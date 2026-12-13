@@ -1,6 +1,6 @@
 # Compiled binaries
-bin/
-hnasctl
+/bin/
+/hnasctl
 *.exe
 *.out
 *.test
