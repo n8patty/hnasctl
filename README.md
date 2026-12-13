@@ -1,0 +1,146 @@
+# hnasctl — High-Performance Hitachi NAS (HNAS) REST API CLI
+
+`hnasctl` is a zero-dependency Go 1.22 CLI for managing Hitachi NAS Platform (HNAS) / VSP One File clusters over the HNAS File Storage REST API (`v7`, `v8`, `v9`) using API key authentication (`X-Api-Key`).
+
+## Highlights
+
+- **Zero external dependencies**: Compiles offline with Go 1.22+ standard library only (`go.mod` has no `require` entries), producing a compact static binary (`CGO_ENABLED=0`).
+- **High-performance HTTP engine**:
+  - Persistent HTTP/2 + keep-alive connection pooling (`MaxIdleConns=128`, `MaxIdleConnsPerHost=64`)
+  - LRU TLS session cache (`tls.NewLRUClientSessionCache`) to minimize TLS handshake overhead on port `8444`
+  - Bounded concurrent worker pool for multi-resource `status`, parallel `snapshots bulk-create`, and streaming `batch` execution
+  - Automatic retries with capped exponential backoff + jitter and `Retry-After` support on transient errors (`429`, `5xx`, network errors)
+  - Optional `httptrace` latency diagnostics (`--timing` / `-v`) with API key redaction (`****1234`)
+  - Async HTTP `202 Accepted` job polling (`--wait`)
+  - 64 KiB buffered output writers for fast table, wide, JSON, compact JSON, NDJSON, CSV, TSV, and quiet ID rendering
+- **Multi-version HNAS resilience**: Supports API versions `v7`, `v8`, `v9` (`--api-version`), automatic path fallbacks (`/storage/storage-pools` ↔ `/storage/spans`, `/storage/cifs-shares` ↔ `/storage/shares`, `/storage/nfs-exports` ↔ `/storage/exports`), flexible numeric/string ID decoding, and a direct `raw` endpoint escape hatch.
+- **Multi-cluster profiles**: Persists named cluster profiles in `~/.config/hnasctl/config.json` with strict `0600` permissions.
+
+## Build & Install (Go 1.22+)
+
+```bash
+go install github.com/n8patty/hnasctl/cmd/hnasctl@latest
+```
+
+Or build from source:
+
+```bash
+go build -trimpath -ldflags "-s -w" -o bin/hnasctl ./cmd/hnasctl
+# or:
+make build
+```
+
+Run tests and benchmarks:
+
+```bash
+make test
+make bench
+```
+
+## Authentication & Configuration
+
+Generate an API key on your HNAS cluster via the HNAS CLI:
+
+```text
+hnas:$ apikey-create "hnasctl-admin"
+```
+
+Then save a profile (recommended) or use environment variables / CLI flags:
+
+```bash
+# Save a named profile (stored at ~/.config/hnasctl/config.json with mode 0600)
+./bin/hnasctl config set prod \
+  --endpoint 172.27.5.11 \
+  --api-key "$HNAS_API_KEY" \
+  --api-version v9 \
+  --insecure \
+  --use
+
+# Verify connectivity and API key auth
+./bin/hnasctl config test
+```
+
+If no port is specified on `--endpoint`, `hnasctl` automatically normalizes it to `https://<host>:8444`.
+
+### Configuration Precedence
+
+1. CLI flags (`--endpoint`, `--api-key`, `--api-version`, `--auth-header`, `--insecure`, `--ca-cert`, `--timeout`, `--retries`)
+2. Environment variables (`HNAS_ENDPOINT`, `HNAS_API_KEY`, `HNAS_API_VERSION`, `HNAS_AUTH_HEADER`, `HNAS_INSECURE`, `HNAS_CA_CERT`, `HNAS_PROFILE`, `HNAS_TIMEOUT`, `HNAS_RETRIES`, `HNAS_CONFIG`)
+3. Active profile in `~/.config/hnasctl/config.json`
+4. Defaults (`api_version=v9`, `auth_header=X-Api-Key`, `timeout=30s`, `retries=3`)
+
+## Usage Examples
+
+```bash
+# Concurrent cluster overview (fetches nodes, EVSs, pools, filesystems, drives in parallel)
+hnasctl status
+hnasctl status --watch 5s
+hnasctl status -o json
+
+# Nodes, EVSs, Storage Pools (Spans), System Drives, Events
+hnasctl nodes list -o wide
+hnasctl evs list
+hnasctl evs enable 2 --wait
+hnasctl pools list
+hnasctl drives list -o csv
+hnasctl events list --severity warning --limit 100
+
+# Filesystems (human-readable sizes supported: 500G, 2TiB, etc.)
+hnasctl fs list --evs 1 -o wide
+hnasctl fs create --label finance --pool 1 --evs 1 --capacity 2TiB --thin --wait
+hnasctl fs expand fs-1 --capacity 4TiB --wait
+hnasctl fs mount fs-1
+hnasctl fs delete fs-1 --yes
+
+# SMB/CIFS Shares & NFS Exports
+hnasctl shares list --evs 1
+hnasctl shares create --name finance --fs fs-1 --evs 1 --path /finance --comment "Finance Dept"
+hnasctl exports list --evs 1 -o wide
+hnasctl exports create --name /exports/app --fs fs-1 --evs 1 --path /app --access "10.0.0.0/24(rw)"
+
+# Snapshots (including high-throughput parallel snapshots across all filesystems)
+hnasctl snapshots list --fs fs-1
+hnasctl snapshots create --fs fs-1 --name pre-upgrade
+hnasctl snapshots bulk-create --name nightly-20261212 --all --concurrency 16
+
+# Virtual Volumes & Quotas
+hnasctl vvols list --fs fs-1
+hnasctl quotas create --fs fs-1 --type virtual-volume --target team-a --limit 500GiB --warning 400GiB
+
+# Direct REST escape hatch (works with any endpoint/version)
+hnasctl raw GET /storage/nodes --timing
+hnasctl raw GET /storage/file-devices/ntp-servers -o json-compact
+hnasctl raw POST /storage/snapshots -d '{"filesystemId":"fs-1","name":"manual"}' --wait
+
+# High-throughput parallel batch engine (NDJSON or 'METHOD /path [json]' lines)
+printf "GET /storage/nodes\nGET /storage/virtual-servers\nGET /storage/storage-pools\n" \
+  | hnasctl batch --concurrency 8 -o ndjson
+
+# Shell completion
+source <(hnasctl completion bash)
+```
+
+## Output Formats (`-o` / `--output`)
+
+- `table` (default): aligned human-readable columns
+- `wide`: extended columns
+- `json`: pretty-printed lossless JSON
+- `json-compact`: single-line minified JSON
+- `ndjson`: newline-delimited JSON (ideal for `jq` streaming)
+- `csv` / `tsv`: spreadsheet/script-friendly delimited output
+- `quiet`: resource IDs only (ideal for `xargs` pipelines)
+
+## Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | General runtime or API error |
+| `2` | Invalid CLI arguments or flags |
+| `3` | Authentication / authorization error (`401` / `403`) |
+| `4` | Resource not found (`404`) |
+| `130` | Interrupted (`SIGINT` / `SIGTERM`) |
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

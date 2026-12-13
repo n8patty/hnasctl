@@ -1,0 +1,173 @@
+package commands
+
+import (
+	"context"
+	"flag"
+
+	"github.com/n8patty/hnasctl/internal/cli"
+	"github.com/n8patty/hnasctl/internal/output"
+)
+
+func newDrivesCmd(app *App) *cli.Command {
+	cmd := &cli.Command{
+		Name:    "drives",
+		Aliases: []string{"drive", "system-drives", "sd"},
+		Short:   "Inspect backend system drives (LUNs)",
+	}
+
+	listCmd := &cli.Command{
+		Name:    "list",
+		Aliases: []string{"ls"},
+		Short:   "List system drives",
+		Run: func(ctx context.Context, args []string) error {
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+
+			items, resp, err := client.ListSystemDrives(ctx)
+			if err != nil {
+				return err
+			}
+			rows := make([][]string, 0, len(items))
+			wideRows := make([][]string, 0, len(items))
+			ids := make([]string, 0, len(items))
+			for _, d := range items {
+				ids = append(ids, d.CanonicalID())
+				rows = append(rows, []string{
+					output.Dash(d.CanonicalID()),
+					output.Dash(d.CanonicalName()),
+					output.Dash(d.CanonicalPool()),
+					output.Dash(d.Status),
+					output.FormatBytes(int64(d.CapacityBytes), opts.RawBytes),
+					output.Dash(d.Tier),
+				})
+				wideRows = append(wideRows, []string{
+					output.Dash(d.CanonicalID()),
+					output.Dash(d.CanonicalName()),
+					output.Dash(d.CanonicalPool()),
+					output.Dash(d.Status),
+					output.FormatBytes(int64(d.CapacityBytes), opts.RawBytes),
+					output.Dash(d.Tier),
+					output.Dash(d.Vendor),
+					output.Dash(d.Model),
+					output.Dash(d.SerialNumber),
+				})
+			}
+			return output.Write(app.Stdout, opts, output.TableSpec{
+				Headers:     []string{"ID", "LABEL", "POOL", "STATUS", "CAPACITY", "TIER"},
+				WideHeaders: []string{"ID", "LABEL", "POOL", "STATUS", "CAPACITY", "TIER", "VENDOR", "MODEL", "SERIAL"},
+				Rows:        rows,
+				WideRows:    wideRows,
+				IDs:         ids,
+				RawJSON:     resp.Body,
+				Data:        items,
+			})
+		},
+	}
+
+	getCmd := &cli.Command{
+		Name:  "get",
+		Use:   "get <drive-id>",
+		Short: "Get system drive details",
+		Run: func(ctx context.Context, args []string) error {
+			id, err := requireArg(args, "drive-id")
+			if err != nil {
+				return err
+			}
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+
+			d, resp, err := client.GetSystemDrive(ctx, id)
+			if err != nil {
+				return err
+			}
+			pairs := [][2]string{
+				{"Drive ID", output.Dash(d.CanonicalID())},
+				{"Label", output.Dash(d.CanonicalName())},
+				{"Pool", output.Dash(d.CanonicalPool())},
+				{"Status", output.Dash(d.Status)},
+				{"Capacity", output.FormatBytes(int64(d.CapacityBytes), opts.RawBytes)},
+				{"Tier", output.Dash(d.Tier)},
+				{"Vendor", output.Dash(d.Vendor)},
+				{"Model", output.Dash(d.Model)},
+				{"Serial", output.Dash(d.SerialNumber)},
+			}
+			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, d)
+		},
+	}
+
+	cmd.AddCommand(listCmd, getCmd)
+	return cmd
+}
+
+func newEventsCmd(app *App) *cli.Command {
+	cmd := &cli.Command{
+		Name:    "events",
+		Aliases: []string{"event", "logs"},
+		Short:   "Inspect HNAS cluster events and alerts",
+	}
+
+	var sev string
+	var limit int
+	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
+	listFlags.StringVar(&sev, "severity", "", "Filter by severity (e.g. information, warning, severe)")
+	listFlags.IntVar(&limit, "limit", 50, "Maximum number of events to request")
+	listCmd := &cli.Command{
+		Name:    "list",
+		Aliases: []string{"ls"},
+		Short:   "List cluster events",
+		Flags:   listFlags,
+		Run: func(ctx context.Context, args []string) error {
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+
+			items, resp, err := client.ListEvents(ctx, sev, limit)
+			if err != nil {
+				return err
+			}
+			rows := make([][]string, 0, len(items))
+			ids := make([]string, 0, len(items))
+			for _, e := range items {
+				ids = append(ids, e.CanonicalID())
+				rows = append(rows, []string{
+					output.Dash(e.CanonicalID()),
+					output.Dash(e.CanonicalTime()),
+					output.Dash(e.CanonicalSeverity()),
+					output.Dash(e.Component),
+					output.Dash(e.NodeID.String()),
+					output.Dash(e.CanonicalMessage()),
+				})
+			}
+			return output.Write(app.Stdout, opts, output.TableSpec{
+				Headers: []string{"ID", "TIMESTAMP", "SEVERITY", "COMPONENT", "NODE", "MESSAGE"},
+				Rows:    rows,
+				IDs:     ids,
+				RawJSON: resp.Body,
+				Data:    items,
+			})
+		},
+	}
+
+	cmd.AddCommand(listCmd)
+	return cmd
+}
