@@ -78,8 +78,12 @@ func newMockHNASServer(t *testing.T, snapCounter *int32) *httptest.Server {
 			_, _ = w.Write([]byte(`{"quotas":[{"objectId":"q-1","targetType":"VIRTUAL_VOLUME","quota":{"logEvent":true,"diskUsage":1073741824,"diskUsageThreshold":{"limit":10737418240,"isHard":true}}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/system-drives":
 			_, _ = w.Write([]byte(`{"systemDrives":[{"systemDriveId":0,"label":"sd-0","spanLabel":"span-tier0","status":"OK","capacity":10995116277760,"tier":"NVMe"}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/events":
-			_, _ = w.Write([]byte(`{"events":[{"eventId":101,"timestamp":"2026-12-15T20:00:00Z","severity":"INFO","component":"Cluster","nodeId":1,"message":"Node online"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/file-devices":
+			_, _ = w.Write([]byte(`{"name":"hnas-cluster-01","model":"HNAS 5300","firmwareVersion":"14.6.2","status":"ONLINE"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/file-devices/ethernet-interfaces":
+			_, _ = w.Write([]byte(`{"ethernetInterfaces":[{"name":"ag1","type":"AGGREGATE","status":"UP","speed":"10Gbps","mtu":9000,"isAggregationAllowed":false,"isVirtualServerIpAllowed":true}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/file-devices/ntp-servers":
+			_, _ = w.Write([]byte(`{"ntpServers":["10.0.0.123","10.0.0.124"]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"errorMsg":"Not found","errorDetail":{"message":"Invalid endpoint path"}}`))
@@ -213,10 +217,18 @@ func TestEndToEndCLICommands(t *testing.T) {
 		t.Fatalf("quotas list failed: err=%v out=%s", err, out)
 	}
 
-	// 9. Events
-	out, _, err = runCLI(t, "", "--config", cfgPath, "events", "list")
-	if err != nil || !strings.Contains(out, "Node online") {
-		t.Fatalf("events list failed: err=%v out=%s", err, out)
+	// 9. File-device system info, Ethernet interfaces, and NTP servers
+	out, _, err = runCLI(t, "", "--config", cfgPath, "device", "info")
+	if err != nil || !strings.Contains(out, "hnas-cluster-01") {
+		t.Fatalf("device info failed: err=%v out=%s", err, out)
+	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "device", "interfaces")
+	if err != nil || !strings.Contains(out, "ag1") {
+		t.Fatalf("device interfaces failed: err=%v out=%s", err, out)
+	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "device", "ntp")
+	if err != nil || !strings.Contains(out, "10.0.0.123") {
+		t.Fatalf("device ntp failed: err=%v out=%s", err, out)
 	}
 
 	// 10. Raw API escape hatch

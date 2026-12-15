@@ -2,7 +2,7 @@ package commands
 
 import (
 	"context"
-	"flag"
+	"fmt"
 
 	"github.com/n8patty/hnasctl/internal/cli"
 	"github.com/n8patty/hnasctl/internal/output"
@@ -113,23 +113,16 @@ func newDrivesCmd(app *App) *cli.Command {
 	return cmd
 }
 
-func newEventsCmd(app *App) *cli.Command {
+func newDeviceCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
-		Name:    "events",
-		Aliases: []string{"event", "logs"},
-		Short:   "Inspect HNAS cluster events and alerts",
+		Name:    "device",
+		Aliases: []string{"system", "file-devices"},
+		Short:   "Inspect HNAS file-device system info, Ethernet interfaces, and NTP servers",
 	}
 
-	var sev string
-	var limit int
-	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
-	listFlags.StringVar(&sev, "severity", "", "Filter by severity (e.g. information, warning, severe)")
-	listFlags.IntVar(&limit, "limit", 50, "Maximum number of events to request")
-	listCmd := &cli.Command{
-		Name:    "list",
-		Aliases: []string{"ls"},
-		Short:   "List cluster events",
-		Flags:   listFlags,
+	infoCmd := &cli.Command{
+		Name:  "info",
+		Short: "Get HNAS file-device information (GET /storage/file-devices)",
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
 			if err != nil {
@@ -141,25 +134,65 @@ func newEventsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			items, resp, err := client.ListEvents(ctx, sev, limit)
+			dev, resp, err := client.GetFileDevices(ctx)
+			if err != nil {
+				return err
+			}
+			pairs := [][2]string{
+				{"Name", output.Dash(dev.Name)},
+				{"Cluster", output.Dash(dev.ClusterName)},
+				{"Model", output.Dash(dev.Model)},
+				{"Firmware", output.Dash(dev.FirmwareVersion)},
+				{"Serial Number", output.Dash(dev.SerialNumber)},
+				{"Status", output.Dash(dev.Status)},
+			}
+			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, dev)
+		},
+	}
+
+	ifacesCmd := &cli.Command{
+		Name:    "interfaces",
+		Aliases: []string{"ifaces", "net"},
+		Short:   "List Ethernet and aggregate interfaces (GET /storage/file-devices/ethernet-interfaces)",
+		Run: func(ctx context.Context, args []string) error {
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+
+			items, resp, err := client.ListEthernetInterfaces(ctx)
 			if err != nil {
 				return err
 			}
 			rows := make([][]string, 0, len(items))
 			ids := make([]string, 0, len(items))
-			for _, e := range items {
-				ids = append(ids, e.CanonicalID())
+			for _, iface := range items {
+				ids = append(ids, iface.Name)
+				status := iface.Status
+				if status == "" {
+					status = iface.LinkStatus
+				}
+				mtu := "-"
+				if iface.MTU > 0 {
+					mtu = fmt.Sprintf("%d", iface.MTU)
+				}
 				rows = append(rows, []string{
-					output.Dash(e.CanonicalID()),
-					output.Dash(e.CanonicalTime()),
-					output.Dash(e.CanonicalSeverity()),
-					output.Dash(e.Component),
-					output.Dash(e.NodeID.String()),
-					output.Dash(e.CanonicalMessage()),
+					output.Dash(iface.Name),
+					output.Dash(iface.Type),
+					output.Dash(status),
+					output.Dash(iface.Speed),
+					mtu,
+					output.BoolYN(iface.IsAggregationAllowed),
+					output.BoolYN(iface.IsVirtualServerIPAllowed),
 				})
 			}
 			return output.Write(app.Stdout, opts, output.TableSpec{
-				Headers: []string{"ID", "TIMESTAMP", "SEVERITY", "COMPONENT", "NODE", "MESSAGE"},
+				Headers: []string{"NAME", "TYPE", "STATUS", "SPEED", "MTU", "AGG ALLOWED", "EVS IP ALLOWED"},
 				Rows:    rows,
 				IDs:     ids,
 				RawJSON: resp.Body,
@@ -168,6 +201,44 @@ func newEventsCmd(app *App) *cli.Command {
 		},
 	}
 
-	cmd.AddCommand(listCmd)
+	ntpCmd := &cli.Command{
+		Name:  "ntp",
+		Short: "List configured NTP servers (GET /storage/file-devices/ntp-servers)",
+		Run: func(ctx context.Context, args []string) error {
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+
+			items, resp, err := client.ListNTPServers(ctx)
+			if err != nil {
+				return err
+			}
+			rows := make([][]string, 0, len(items))
+			ids := make([]string, 0, len(items))
+			for _, s := range items {
+				addr := s.CanonicalAddress()
+				ids = append(ids, addr)
+				rows = append(rows, []string{
+					output.Dash(addr),
+					output.Dash(s.Status),
+				})
+			}
+			return output.Write(app.Stdout, opts, output.TableSpec{
+				Headers: []string{"SERVER", "STATUS"},
+				Rows:    rows,
+				IDs:     ids,
+				RawJSON: resp.Body,
+				Data:    items,
+			})
+		},
+	}
+
+	cmd.AddCommand(infoCmd, ifacesCmd, ntpCmd)
 	return cmd
 }

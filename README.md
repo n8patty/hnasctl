@@ -77,13 +77,15 @@ hnasctl status
 hnasctl status --watch 5s
 hnasctl status -o json
 
-# Nodes, EVSs, Storage Pools (Spans), System Drives, Events
+# Nodes, EVSs, Storage Pools (Spans), System Drives, Device / Network
 hnasctl nodes list -o wide
 hnasctl evs list
 hnasctl evs enable 2 --wait
 hnasctl pools list
 hnasctl drives list -o csv
-hnasctl events list --severity warning --limit 100
+hnasctl device info
+hnasctl device interfaces
+hnasctl device ntp
 
 # Filesystems (human-readable sizes supported: 500G, 2TiB, etc.)
 hnasctl fs list --evs 1 -o wide

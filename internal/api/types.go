@@ -785,25 +785,40 @@ func (d SystemDrive) CanonicalPool() string {
 	return firstNonEmpty(d.SpanLabel, d.StoragePoolID.String(), d.SpanID.String())
 }
 
-// Event represents an HNAS system event / log entry.
-type Event struct {
-	ID        FlexID `json:"id,omitempty"`
-	EventID   FlexID `json:"eventId,omitempty"`
-	Timestamp string `json:"timestamp,omitempty"`
-	Time      string `json:"time,omitempty"`
-	Severity  string `json:"severity,omitempty"`
-	Level     string `json:"level,omitempty"`
-	Component string `json:"component,omitempty"`
-	NodeID    FlexID `json:"nodeId,omitempty"`
-	EVSId     FlexID `json:"evsId,omitempty"`
-	Message   string `json:"message,omitempty"`
-	Summary   string `json:"summary,omitempty"`
+// FileDevice represents top-level HNAS cluster/device info (/storage/file-devices).
+type FileDevice struct {
+	ObjectID        FlexID `json:"objectId,omitempty"`
+	Name            string `json:"name,omitempty"`
+	Model           string `json:"model,omitempty"`
+	FirmwareVersion string `json:"firmwareVersion,omitempty"`
+	SerialNumber    string `json:"serialNumber,omitempty"`
+	ClusterName     string `json:"clusterName,omitempty"`
+	Status          string `json:"status,omitempty"`
 }
 
-func (e Event) CanonicalID() string       { return firstNonEmpty(e.EventID.String(), e.ID.String()) }
-func (e Event) CanonicalTime() string     { return firstNonEmpty(e.Timestamp, e.Time) }
-func (e Event) CanonicalSeverity() string { return firstNonEmpty(e.Severity, e.Level) }
-func (e Event) CanonicalMessage() string  { return firstNonEmpty(e.Message, e.Summary) }
+// EthernetInterface represents a network or aggregate port (/storage/file-devices/ethernet-interfaces).
+type EthernetInterface struct {
+	Name                     string `json:"name,omitempty"`
+	Type                     string `json:"type,omitempty"`
+	Status                   string `json:"status,omitempty"`
+	LinkStatus               string `json:"linkStatus,omitempty"`
+	Speed                    string `json:"speed,omitempty"`
+	MTU                      int    `json:"mtu,omitempty"`
+	IsAggregationAllowed     bool   `json:"isAggregationAllowed,omitempty"`
+	IsVirtualServerIPAllowed bool   `json:"isVirtualServerIpAllowed,omitempty"`
+}
+
+// NTPServer represents an NTP server entry (/storage/file-devices/ntp-servers).
+type NTPServer struct {
+	Address string `json:"address,omitempty"`
+	Server  string `json:"server,omitempty"`
+	Host    string `json:"host,omitempty"`
+	Status  string `json:"status,omitempty"`
+}
+
+func (n NTPServer) CanonicalAddress() string {
+	return firstNonEmpty(n.Address, n.Server, n.Host)
+}
 
 // JobStatus represents an async HNAS REST job/task response (HTTP 202).
 type JobStatus struct {

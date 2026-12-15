@@ -33,10 +33,43 @@ func (c *Client) doWithFallback(ctx context.Context, method, primaryPath, fallba
 	return resp, err
 }
 
-// --- File Devices / System Info ---
+// --- File Devices / System & Network Info ---
 
-func (c *Client) GetFileDevices(ctx context.Context) (*Response, error) {
-	return c.Do(ctx, http.MethodGet, "/storage/file-devices", nil, nil)
+func (c *Client) GetFileDevices(ctx context.Context) (FileDevice, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, "/storage/file-devices", nil, nil)
+	if err != nil {
+		return FileDevice{}, nil, err
+	}
+	item, err := DecodeObject[FileDevice](resp.Body, "fileDevice")
+	return item, resp, err
+}
+
+func (c *Client) ListEthernetInterfaces(ctx context.Context) ([]EthernetInterface, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, "/storage/file-devices/ethernet-interfaces", nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := DecodeList[EthernetInterface](resp.Body, "ethernetInterfaces")
+	return items, resp, err
+}
+
+func (c *Client) ListNTPServers(ctx context.Context) ([]NTPServer, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, "/storage/file-devices/ntp-servers", nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	// HNAS may return {"ntpServers": ["10.0.0.1", ...]} or objects; support both cleanly.
+	var strList []string
+	if strs, err := DecodeList[string](resp.Body, "ntpServers", "servers"); err == nil && len(strs) > 0 {
+		strList = strs
+		out := make([]NTPServer, 0, len(strList))
+		for _, addr := range strList {
+			out = append(out, NTPServer{Address: addr})
+		}
+		return out, resp, nil
+	}
+	items, err := DecodeList[NTPServer](resp.Body, "ntpServers", "servers")
+	return items, resp, err
 }
 
 // --- Nodes ---
@@ -924,24 +957,6 @@ func (c *Client) GetSystemDrive(ctx context.Context, id string) (SystemDrive, *R
 		}
 	}
 	return items[0], resp, nil
-}
-
-// --- Events ---
-
-func (c *Client) ListEvents(ctx context.Context, severity string, limit int) ([]Event, *Response, error) {
-	q := url.Values{}
-	if severity != "" {
-		q.Set("severity", severity)
-	}
-	if limit > 0 {
-		q.Set("limit", fmt.Sprintf("%d", limit))
-	}
-	resp, err := c.doWithFallback(ctx, http.MethodGet, "/storage/events", "/events", q, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	items, err := DecodeList[Event](resp.Body, "events", "logs")
-	return items, resp, err
 }
 
 // --- Concurrent Cluster Summary ---
