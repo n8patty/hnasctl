@@ -17,7 +17,7 @@ func newMockHNASServer(t *testing.T, snapCounter *int32) *httptest.Server {
 	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != "valid-hnas-key" {
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"message":"invalid api key"}`))
+			_, _ = w.Write([]byte(`{"errorMsg":"Authentication failed","errorDetail":{"message":"Invalid API key"}}`))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -25,30 +25,64 @@ func newMockHNASServer(t *testing.T, snapCounter *int32) *httptest.Server {
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/nodes":
 			_, _ = w.Write([]byte(`{"nodes":[{"nodeId":1,"name":"hnas-node-1","model":"HNAS 5300","status":"ONLINE","hardwareState":"OK","firmwareVersion":"14.6.2","ipAddress":"10.0.0.10"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/virtual-servers":
-			_, _ = w.Write([]byte(`{"virtualServers":[{"evsId":1,"name":"evs-prod","status":"ONLINE","nodeId":1,"ipAddresses":["10.0.1.10"]}]}`))
+			_, _ = w.Write([]byte(`{"virtualServers":[{"objectId":"evs-obj-1","virtualServerId":1,"name":"evs-prod","status":"ONLINE","nodeId":1,"ipAddresses":["10.0.1.10"]},{"objectId":"evs-obj-2","virtualServerId":2,"name":"evs-dev","status":"ONLINE","nodeId":1,"ipAddresses":["10.0.1.11"]}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/storage-pools":
-			_, _ = w.Write([]byte(`{"storagePools":[{"spanId":1,"label":"span-tier0","isHealthy":true,"capacity":10995116277760,"usedCapacity":4398046511104,"freeCapacity":6597069766656,"tier":"NVMe"}]}`))
+			_, _ = w.Write([]byte(`{"storagePools":[{"objectId":"sp-1","storagePoolId":1,"label":"span-tier0","isHealthy":true,"capacity":10995116277760,"usedCapacity":4398046511104,"freeCapacity":6597069766656,"tier":"NVMe"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystems":
-			_, _ = w.Write([]byte(`{"filesystems":[{"filesystemId":"fs-1","label":"finance","evsId":1,"spanLabel":"span-tier0","mountStatus":"MOUNTED","capacity":2199023255552,"usedCapacity":1099511627776},{"filesystemId":"fs-2","label":"engineering","evsId":1,"spanLabel":"span-tier0","mountStatus":"MOUNTED","capacity":4398046511104,"usedCapacity":1099511627776}]}`))
+			_, _ = w.Write([]byte(`{"filesystems":[{"objectId":"fs-1","filesystemId":"fs-1","label":"finance","virtualServerId":1,"spanLabel":"span-tier0","status":"MOUNTED","capacity":2199023255552,"usedCapacity":1099511627776},{"objectId":"fs-2","filesystemId":"fs-2","label":"engineering","virtualServerId":2,"spanLabel":"span-tier0","status":"MOUNTED","capacity":4398046511104,"usedCapacity":1099511627776}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystems/fs-1":
+			_, _ = w.Write([]byte(`{"filesystem":{"objectId":"fs-1","filesystemId":"fs-1","label":"finance","virtualServerId":1,"status":"MOUNTED"}}`))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v9/storage/filesystems/fs-1":
 			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/cifs-shares":
-			_, _ = w.Write([]byte(`{"cifsShares":[{"id":"sh-1","name":"finance","evsId":1,"filesystemLabel":"finance","path":"/finance","readOnly":false}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/nfs-exports":
-			_, _ = w.Write([]byte(`{"nfsExports":[{"id":"ex-1","name":"/exports/eng","evsId":1,"filesystemLabel":"engineering","exportPath":"/eng","accessConfiguration":"10.0.0.0/24(rw)"}]}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v9/storage/snapshots":
+		// Official HNAS v9 CIFS/SMB share endpoints
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/virtual-servers/1/cifs":
+			_, _ = w.Write([]byte(`{"filesystemShares":[{"objectId":"sh-1","name":"finance","virtualServerId":1,"filesystemId":"fs-1","path":"\\finance","settings":{"comment":"Finance Share","cacheOption":"MANUAL_CACHING_DOCS"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/virtual-servers/2/cifs":
+			_, _ = w.Write([]byte(`{"filesystemShares":[{"objectId":"sh-2","name":"eng-smb","virtualServerId":2,"filesystemId":"fs-2","path":"\\eng","settings":{"comment":"Eng Share"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystem-shares/cifs/sh-1":
+			_, _ = w.Write([]byte(`{"filesystemShare":{"objectId":"sh-1","name":"finance","virtualServerId":1,"filesystemId":"fs-1","path":"\\finance","settings":{"comment":"Finance Share","cacheOption":"MANUAL_CACHING_DOCS"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystem-shares/cifs/sh-1/authentications":
+			_, _ = w.Write([]byte(`{"cifsAuthentications":[{"name":"Everyone","encodedName":"Everyone","type":"GROUP","permission":"FULL_CONTROL"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v9/storage/filesystem-shares/cifs":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"filesystemShare":{"objectId":"sh-new","name":"newshare"}}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v9/storage/filesystem-shares/cifs/sh-1":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v9/storage/filesystem-shares/cifs/sh-1":
+			w.WriteHeader(http.StatusNoContent)
+		// Official HNAS v9 NFS export endpoints
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/virtual-servers/1/nfs":
+			_, _ = w.Write([]byte(`{"filesystemShares":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/virtual-servers/2/nfs":
+			_, _ = w.Write([]byte(`{"filesystemShares":[{"objectId":"ex-1","name":"/exports/eng","virtualServerId":2,"filesystemId":"fs-2","path":"/eng","settings":{"accessConfig":"10.0.0.0/24(rw)","snapshotOption":"SHOW_AND_ALLOW_ACCESS"}}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v9/storage/filesystem-shares/nfs":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"filesystemShare":{"objectId":"ex-new","name":"/exports/app"}}`))
+		// Official HNAS v9 filesystem-snapshots endpoints
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystem-snapshots/fs-1/null":
+			_, _ = w.Write([]byte(`{"snapshots":[{"objectId":"snap-1","displayName":"nightly-1","filesystemId":"fs-1","creationTime":"2026-12-15T00:00:00Z","status":"ACTIVE"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystem-snapshots/fs-2/null":
+			_, _ = w.Write([]byte(`{"snapshots":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v9/storage/filesystem-snapshots":
 			if snapCounter != nil {
 				atomic.AddInt32(snapCounter, 1)
 			}
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"snapshotId":"snap-1","status":"ACTIVE"}`))
+			_, _ = w.Write([]byte(`{"snapshot":{"objectId":"snap-new","displayName":"nightly-test","status":"ACTIVE"}}`))
+		// Official HNAS v9 virtual-volumes & quotas endpoints
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystems/fs-1/virtual-volumes":
+			_, _ = w.Write([]byte(`{"virtualVolumes":[{"objectId":"vv-1","name":"vv-finance","virtualServerId":1,"filesystemId":"fs-1","path":"/vv-finance"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/filesystems/fs-2/virtual-volumes":
+			_, _ = w.Write([]byte(`{"virtualVolumes":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/virtual-volumes/vv-1/quotas":
+			_, _ = w.Write([]byte(`{"quotas":[{"objectId":"q-1","targetType":"VIRTUAL_VOLUME","quota":{"logEvent":true,"diskUsage":1073741824,"diskUsageThreshold":{"limit":10737418240,"isHard":true}}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/system-drives":
-			_, _ = w.Write([]byte(`{"systemDrives":[{"id":0,"label":"sd-0","spanLabel":"span-tier0","status":"OK","capacity":10995116277760,"tier":"NVMe"}]}`))
+			_, _ = w.Write([]byte(`{"systemDrives":[{"systemDriveId":0,"label":"sd-0","spanLabel":"span-tier0","status":"OK","capacity":10995116277760,"tier":"NVMe"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v9/storage/events":
-			_, _ = w.Write([]byte(`{"events":[{"eventId":101,"timestamp":"2026-12-12T20:00:00Z","severity":"INFO","component":"Cluster","nodeId":1,"message":"Node online"}]}`))
+			_, _ = w.Write([]byte(`{"events":[{"eventId":101,"timestamp":"2026-12-15T20:00:00Z","severity":"INFO","component":"Cluster","nodeId":1,"message":"Node online"}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"message":"not found"}`))
+			_, _ = w.Write([]byte(`{"errorMsg":"Not found","errorDetail":{"message":"Invalid endpoint path"}}`))
 		}
 	}))
 }
@@ -101,7 +135,7 @@ func TestEndToEndCLICommands(t *testing.T) {
 		t.Fatalf("unexpected status output:\n%s", out)
 	}
 
-	// 3. Filesystems list in quiet and json formats
+	// 3. Filesystems list in quiet format
 	out, _, err = runCLI(t, "", "--config", cfgPath, "fs", "list", "-o", "quiet")
 	if err != nil {
 		t.Fatalf("fs list quiet: %v", err)
@@ -123,7 +157,7 @@ func TestEndToEndCLICommands(t *testing.T) {
 		t.Fatalf("unexpected delete output: %s", out)
 	}
 
-	// 5. Parallel bulk snapshot creation across all filesystems
+	// 5. Parallel bulk snapshot creation across all filesystems (/storage/filesystem-snapshots)
 	out, _, err = runCLI(t, "", "--config", cfgPath, "snapshots", "bulk-create", "--name", "nightly-test", "--all", "--concurrency", "4")
 	if err != nil {
 		t.Fatalf("snapshots bulk-create failed: %v", err)
@@ -135,21 +169,57 @@ func TestEndToEndCLICommands(t *testing.T) {
 		t.Fatalf("unexpected bulk-create output:\n%s", out)
 	}
 
-	// 6. Shares, exports, events
-	out, _, err = runCLI(t, "", "--config", cfgPath, "shares", "list", "-o", "csv")
-	if err != nil || !strings.Contains(out, "sh-1,finance") {
-		t.Fatalf("shares list csv failed: err=%v out=%s", err, out)
+	// 5b. Snapshots list across all filesystems via /storage/filesystem-snapshots/{fsId}/null
+	out, _, err = runCLI(t, "", "--config", cfgPath, "snapshots", "list")
+	if err != nil || !strings.Contains(out, "nightly-1") {
+		t.Fatalf("snapshots list failed: err=%v out=%s", err, out)
 	}
+
+	// 6. CIFS shares via /storage/virtual-servers/{id}/cifs (all EVSs concurrently + single EVS + auth + create + patch + delete)
+	out, _, err = runCLI(t, "", "--config", cfgPath, "shares", "list", "-o", "csv")
+	if err != nil || !strings.Contains(out, "sh-1,finance") || !strings.Contains(out, "sh-2,eng-smb") {
+		t.Fatalf("shares list (all EVSs) csv failed: err=%v out=%s", err, out)
+	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "shares", "list", "--evs", "1", "-o", "quiet")
+	if err != nil || out != "sh-1\n" {
+		t.Fatalf("shares list --evs 1 failed: err=%v out=%q", err, out)
+	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "shares", "auth", "sh-1")
+	if err != nil || !strings.Contains(out, "FULL_CONTROL") {
+		t.Fatalf("shares auth failed: err=%v out=%s", err, out)
+	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "shares", "create", "--name", "newshare", "--fs", "fs-1", "--path", `\new`)
+	if err != nil || !strings.Contains(out, "Created CIFS share") {
+		t.Fatalf("shares create (auto-EVS) failed: err=%v out=%s", err, out)
+	}
+
+	// 7. NFS exports via /storage/virtual-servers/{id}/nfs (all EVSs concurrently + create)
 	out, _, err = runCLI(t, "", "--config", cfgPath, "exports", "list", "-o", "wide")
 	if err != nil || !strings.Contains(out, "10.0.0.0/24(rw)") {
 		t.Fatalf("exports list wide failed: err=%v out=%s", err, out)
 	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "exports", "create", "--name", "/exports/app", "--fs", "fs-1", "--path", "/app")
+	if err != nil || !strings.Contains(out, "Created NFS export") {
+		t.Fatalf("exports create failed: err=%v out=%s", err, out)
+	}
+
+	// 8. Virtual volumes & quotas via v9 endpoints
+	out, _, err = runCLI(t, "", "--config", cfgPath, "vvols", "list")
+	if err != nil || !strings.Contains(out, "vv-finance") {
+		t.Fatalf("vvols list failed: err=%v out=%s", err, out)
+	}
+	out, _, err = runCLI(t, "", "--config", cfgPath, "quotas", "list", "--vvol", "vv-1")
+	if err != nil || !strings.Contains(out, "10.00 GiB") {
+		t.Fatalf("quotas list failed: err=%v out=%s", err, out)
+	}
+
+	// 9. Events
 	out, _, err = runCLI(t, "", "--config", cfgPath, "events", "list")
 	if err != nil || !strings.Contains(out, "Node online") {
 		t.Fatalf("events list failed: err=%v out=%s", err, out)
 	}
 
-	// 7. Raw API escape hatch
+	// 10. Raw API escape hatch
 	out, _, err = runCLI(t, "", "--config", cfgPath, "raw", "GET", "/storage/nodes", "-o", "json-compact")
 	if err != nil {
 		t.Fatalf("raw GET failed: %v", err)
@@ -159,7 +229,7 @@ func TestEndToEndCLICommands(t *testing.T) {
 		t.Fatalf("raw GET returned invalid JSON: %v (%s)", err, out)
 	}
 
-	// 8. High-throughput parallel batch command from stdin (mixing plain + NDJSON)
+	// 11. High-throughput parallel batch command from stdin
 	batchInput := "GET /storage/nodes\n{\"id\":\"evs-check\",\"method\":\"GET\",\"path\":\"/storage/virtual-servers\"}\n"
 	out, _, err = runCLI(t, batchInput, "--config", cfgPath, "batch", "--concurrency", "4", "-o", "ndjson")
 	if err != nil {

@@ -141,6 +141,14 @@ func TestClientDoesNotRetry401(t *testing.T) {
 	}
 }
 
+func TestParseHNASErrorDetail(t *testing.T) {
+	body := []byte(`{"errorMsg":"Invalid path","errorDetail":{"message":"Endpoint /v9/storage/shares does not exist"}}`)
+	err := ParseAPIError(http.StatusNotFound, http.MethodGet, "/v9/storage/shares", "", body)
+	if err.Message != "Invalid path" || err.Details != "Endpoint /v9/storage/shares does not exist" {
+		t.Fatalf("unexpected parsed HNAS error: %+v", err)
+	}
+}
+
 func TestFallbackEndpointsAndAsyncWait(t *testing.T) {
 	var pollCount int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

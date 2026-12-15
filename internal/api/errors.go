@@ -39,6 +39,7 @@ func (e *APIError) Error() string {
 }
 
 // ParseAPIError extracts structured error fields from an HNAS JSON or plain-text error response.
+// HNAS REST API v7/v8/v9 error payloads use {"errorMsg": "...", "errorDetail": {"message": "..."}}.
 func ParseAPIError(statusCode int, method, reqURL, requestID string, body []byte) *APIError {
 	apiErr := &APIError{
 		StatusCode: statusCode,
@@ -55,13 +56,18 @@ func ParseAPIError(statusCode int, method, reqURL, requestID string, body []byte
 
 	var payload map[string]any
 	if err := json.Unmarshal(body, &payload); err == nil {
-		// HNAS REST API error payloads may nest under "error" or sit at top-level.
+		// HNAS REST API error payloads may nest under "error" or use top-level errorMsg/errorDetail.
 		if nested, ok := payload["error"].(map[string]any); ok {
 			payload = nested
 		}
 		apiErr.Code = firstString(payload, "errorCode", "code", "id", "status")
-		apiErr.Message = firstString(payload, "message", "errorMessage", "error", "reason", "title")
-		apiErr.Details = firstString(payload, "details", "detail", "description", "cause")
+		apiErr.Message = firstString(payload, "errorMsg", "message", "errorMessage", "error", "reason", "title")
+		if detailObj, ok := payload["errorDetail"].(map[string]any); ok {
+			apiErr.Details = firstString(detailObj, "message", "detail", "description", "cause")
+		}
+		if apiErr.Details == "" {
+			apiErr.Details = firstString(payload, "errorDetail", "details", "detail", "description", "cause")
+		}
 		if apiErr.Message == "" {
 			apiErr.Message = truncateString(trimmed, 300)
 		}

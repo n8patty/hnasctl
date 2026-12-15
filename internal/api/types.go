@@ -126,7 +126,6 @@ func ParseByteSize(input string) (int64, error) {
 		return 0, fmt.Errorf("empty size value")
 	}
 
-	// Find boundary between number and unit suffix.
 	i := 0
 	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == '_') {
 		i++
@@ -184,7 +183,6 @@ func DecodeList[T any](raw []byte, keys ...string) ([]T, error) {
 		return nil, fmt.Errorf("decode list envelope: %w", err)
 	}
 
-	// First check explicit candidate keys.
 	allKeys := make([]string, 0, len(keys)+4)
 	allKeys = append(allKeys, keys...)
 	allKeys = append(allKeys, "items", "data", "results", "entries")
@@ -202,7 +200,6 @@ func DecodeList[T any](raw []byte, keys ...string) ([]T, error) {
 		}
 	}
 
-	// Fallback: if the envelope has any array value, decode it.
 	for k, v := range obj {
 		vt := bytes.TrimSpace(v)
 		if len(vt) > 0 && vt[0] == '[' {
@@ -214,7 +211,6 @@ func DecodeList[T any](raw []byte, keys ...string) ([]T, error) {
 		}
 	}
 
-	// Empty object `{}` -> empty slice.
 	return nil, nil
 }
 
@@ -260,8 +256,10 @@ func firstNonEmpty(vals ...string) string {
 
 // Node represents an HNAS cluster node (/storage/nodes).
 type Node struct {
+	ObjectID        FlexID `json:"objectId,omitempty"`
 	ID              FlexID `json:"id,omitempty"`
 	NodeID          FlexID `json:"nodeId,omitempty"`
+	ClusterNodeID   FlexID `json:"clusterNodeId,omitempty"`
 	Name            string `json:"name,omitempty"`
 	NodeName        string `json:"nodeName,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -278,7 +276,9 @@ type Node struct {
 	Uptime          string `json:"uptime,omitempty"`
 }
 
-func (n Node) CanonicalID() string      { return firstNonEmpty(n.NodeID.String(), n.ID.String()) }
+func (n Node) CanonicalID() string {
+	return firstNonEmpty(n.NodeID.String(), n.ClusterNodeID.String(), n.ObjectID.String(), n.ID.String())
+}
 func (n Node) CanonicalName() string    { return firstNonEmpty(n.Name, n.NodeName) }
 func (n Node) CanonicalModel() string   { return firstNonEmpty(n.Model, n.HardwareModel) }
 func (n Node) CanonicalStatus() string  { return firstNonEmpty(n.Status, n.NodeStatus) }
@@ -287,6 +287,7 @@ func (n Node) CanonicalVersion() string { return firstNonEmpty(n.FirmwareVersion
 
 // VirtualServer represents an Enterprise Virtual Server (EVS) (/storage/virtual-servers).
 type VirtualServer struct {
+	ObjectID        FlexID   `json:"objectId,omitempty"`
 	ID              FlexID   `json:"id,omitempty"`
 	VirtualServerID FlexID   `json:"virtualServerId,omitempty"`
 	EVSId           FlexID   `json:"evsId,omitempty"`
@@ -305,7 +306,10 @@ type VirtualServer struct {
 }
 
 func (v VirtualServer) CanonicalID() string {
-	return firstNonEmpty(v.EVSId.String(), v.VirtualServerID.String(), v.ID.String())
+	return firstNonEmpty(v.VirtualServerID.String(), v.EVSId.String(), v.ObjectID.String(), v.ID.String())
+}
+func (v VirtualServer) CanonicalObjectID() string {
+	return firstNonEmpty(v.ObjectID.String(), v.VirtualServerID.String(), v.EVSId.String(), v.ID.String())
 }
 func (v VirtualServer) CanonicalName() string { return firstNonEmpty(v.Name, v.Label) }
 func (v VirtualServer) CanonicalNode() string {
@@ -330,8 +334,9 @@ func (v VirtualServer) CanonicalIPs() string {
 	return v.IPAddress
 }
 
-// StoragePool represents an HNAS storage pool / span (/storage/storage-pools or /storage/spans).
+// StoragePool represents an HNAS storage pool / span (/storage/storage-pools).
 type StoragePool struct {
+	ObjectID         FlexID      `json:"objectId,omitempty"`
 	ID               FlexID      `json:"id,omitempty"`
 	SpanID           FlexID      `json:"spanId,omitempty"`
 	PoolID           FlexID      `json:"storagePoolId,omitempty"`
@@ -347,12 +352,13 @@ type StoragePool struct {
 	AvailableBytes   FlexInt64   `json:"availableCapacity,omitempty"`
 	UsedBytes        FlexInt64   `json:"usedCapacity,omitempty"`
 	UsedPercent      FlexFloat64 `json:"usedPercent,omitempty"`
+	ChunkSize        FlexInt64   `json:"chunkSize,omitempty"`
 	SystemDriveCount FlexInt64   `json:"systemDriveCount,omitempty"`
 	FilesystemCount  FlexInt64   `json:"filesystemCount,omitempty"`
 }
 
 func (p StoragePool) CanonicalID() string {
-	return firstNonEmpty(p.SpanID.String(), p.PoolID.String(), p.ID.String())
+	return firstNonEmpty(p.PoolID.String(), p.SpanID.String(), p.ObjectID.String(), p.ID.String())
 }
 func (p StoragePool) CanonicalName() string { return firstNonEmpty(p.Label, p.Name) }
 func (p StoragePool) TotalBytes() int64 {
@@ -410,6 +416,7 @@ func (p StoragePool) CanonicalHealth() string {
 
 // Filesystem represents an HNAS file system (/storage/filesystems).
 type Filesystem struct {
+	ObjectID        FlexID      `json:"objectId,omitempty"`
 	ID              FlexID      `json:"id,omitempty"`
 	FilesystemID    FlexID      `json:"filesystemId,omitempty"`
 	Label           string      `json:"label,omitempty"`
@@ -437,24 +444,24 @@ type Filesystem struct {
 }
 
 func (fs Filesystem) CanonicalID() string {
-	return firstNonEmpty(fs.FilesystemID.String(), fs.ID.String())
+	return firstNonEmpty(fs.ObjectID.String(), fs.FilesystemID.String(), fs.ID.String())
 }
 func (fs Filesystem) CanonicalName() string { return firstNonEmpty(fs.Label, fs.Name) }
 func (fs Filesystem) CanonicalEVS() string {
-	return firstNonEmpty(fs.EVSId.String(), fs.VirtualServerID.String(), fs.EVSName)
+	return firstNonEmpty(fs.VirtualServerID.String(), fs.EVSId.String(), fs.EVSName)
 }
 func (fs Filesystem) CanonicalPool() string {
-	return firstNonEmpty(fs.SpanLabel, fs.SpanID.String(), fs.StoragePoolID.String())
+	return firstNonEmpty(fs.SpanLabel, fs.StoragePoolID.String(), fs.SpanID.String())
 }
 func (fs Filesystem) CanonicalStatus() string {
-	if s := firstNonEmpty(fs.MountStatus, fs.Status); s != "" {
+	if s := firstNonEmpty(fs.Status, fs.MountStatus); s != "" {
 		return s
 	}
 	if fs.Mounted != nil {
 		if *fs.Mounted {
 			return "MOUNTED"
 		}
-		return "UNMOUNTED"
+		return "NOT_MOUNTED"
 	}
 	return ""
 }
@@ -499,124 +506,251 @@ func (fs Filesystem) PercentUsed() float64 {
 	return float64(fs.UsedSpaceBytes()) * 100.0 / float64(tot)
 }
 
-// CIFSShare represents an SMB/CIFS share (/storage/cifs-shares or /storage/shares).
+// ShareSettings represents the nested "settings" object returned on HNAS filesystemShares (CIFS & NFS).
+type ShareSettings struct {
+	AccessConfig                       string `json:"accessConfig,omitempty"`
+	SnapshotOption                     string `json:"snapshotOption,omitempty"`
+	TransferToReplicationTargetSetting string `json:"transferToReplicationTargetSetting,omitempty"`
+	LocalReadCacheOption               string `json:"localReadCacheOption,omitempty"`
+	Comment                            string `json:"comment,omitempty"`
+	CacheOption                        string `json:"cacheOption,omitempty"`
+	MaxConcurrentUsers                 int    `json:"maxConcurrentUsers,omitempty"`
+	UserHomeDirectoryMode              string `json:"userHomeDirectoryMode,omitempty"`
+	UserHomeDirectoryPath              string `json:"userHomeDirectoryPath,omitempty"`
+	IsABEEnabled                       bool   `json:"isABEEnabled,omitempty"`
+	IsScanForVirusesEnabled            bool   `json:"isScanForVirusesEnabled,omitempty"`
+	IsFollowSymbolicLinks              bool   `json:"isFollowSymbolicLinks,omitempty"`
+	IsFollowGlobalSymbolicLinks        bool   `json:"isFollowGlobalSymbolicLinks,omitempty"`
+	IsForceFileNameToLowercase         bool   `json:"isForceFileNameToLowercase,omitempty"`
+}
+
+// CIFSShare represents an SMB/CIFS share (/storage/virtual-servers/{id}/cifs and /storage/filesystem-shares/cifs).
 type CIFSShare struct {
-	ID              FlexID `json:"id,omitempty"`
-	ShareID         FlexID `json:"shareId,omitempty"`
-	Name            string `json:"name,omitempty"`
-	ShareName       string `json:"shareName,omitempty"`
-	Path            string `json:"path,omitempty"`
-	FilesystemID    FlexID `json:"filesystemId,omitempty"`
-	FilesystemLabel string `json:"filesystemLabel,omitempty"`
-	EVSId           FlexID `json:"evsId,omitempty"`
-	VirtualServerID FlexID `json:"virtualServerId,omitempty"`
-	Comment         string `json:"comment,omitempty"`
-	CacheMode       string `json:"cacheMode,omitempty"`
-	MaxUsers        int    `json:"maxUsers,omitempty"`
-	ReadOnly        bool   `json:"readOnly,omitempty"`
-	Status          string `json:"status,omitempty"`
+	ObjectID        FlexID         `json:"objectId,omitempty"`
+	ID              FlexID         `json:"id,omitempty"`
+	ShareID         FlexID         `json:"shareId,omitempty"`
+	Name            string         `json:"name,omitempty"`
+	ShareName       string         `json:"shareName,omitempty"`
+	Path            string         `json:"path,omitempty"`
+	FilesystemPath  string         `json:"filesystemPath,omitempty"`
+	FilesystemID    FlexID         `json:"filesystemId,omitempty"`
+	FilesystemLabel string         `json:"filesystemLabel,omitempty"`
+	EVSId           FlexID         `json:"evsId,omitempty"`
+	VirtualServerID FlexID         `json:"virtualServerId,omitempty"`
+	Comment         string         `json:"comment,omitempty"`
+	CacheMode       string         `json:"cacheMode,omitempty"`
+	CacheOption     string         `json:"cacheOption,omitempty"`
+	AccessConfig    string         `json:"accessConfig,omitempty"`
+	MaxUsers        int            `json:"maxUsers,omitempty"`
+	ReadOnly        bool           `json:"readOnly,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	Settings        *ShareSettings `json:"settings,omitempty"`
 }
 
-func (s CIFSShare) CanonicalID() string   { return firstNonEmpty(s.ShareID.String(), s.ID.String(), s.CanonicalName()) }
+func (s CIFSShare) CanonicalID() string {
+	return firstNonEmpty(s.ObjectID.String(), s.ShareID.String(), s.ID.String(), s.CanonicalName())
+}
 func (s CIFSShare) CanonicalName() string { return firstNonEmpty(s.Name, s.ShareName) }
-func (s CIFSShare) CanonicalEVS() string  { return firstNonEmpty(s.EVSId.String(), s.VirtualServerID.String()) }
-func (s CIFSShare) CanonicalFS() string   { return firstNonEmpty(s.FilesystemLabel, s.FilesystemID.String()) }
+func (s CIFSShare) CanonicalPath() string { return firstNonEmpty(s.Path, s.FilesystemPath) }
+func (s CIFSShare) CanonicalEVS() string {
+	return firstNonEmpty(s.VirtualServerID.String(), s.EVSId.String())
+}
+func (s CIFSShare) CanonicalFS() string {
+	return firstNonEmpty(s.FilesystemLabel, s.FilesystemID.String())
+}
+func (s CIFSShare) CanonicalComment() string {
+	if s.Settings != nil && s.Settings.Comment != "" {
+		return s.Settings.Comment
+	}
+	return s.Comment
+}
+func (s CIFSShare) CanonicalCache() string {
+	if s.Settings != nil && s.Settings.CacheOption != "" {
+		return s.Settings.CacheOption
+	}
+	return firstNonEmpty(s.CacheOption, s.CacheMode)
+}
+func (s CIFSShare) CanonicalAccess() string {
+	if s.Settings != nil && s.Settings.AccessConfig != "" {
+		return s.Settings.AccessConfig
+	}
+	return s.AccessConfig
+}
+func (s CIFSShare) CanonicalMaxUsers() int {
+	if s.Settings != nil && s.Settings.MaxConcurrentUsers != 0 {
+		return s.Settings.MaxConcurrentUsers
+	}
+	return s.MaxUsers
+}
 
-// NFSExport represents an NFS export (/storage/nfs-exports or /storage/exports).
+// CIFSAuthentication represents an access control entry on a CIFS share (/storage/filesystem-shares/cifs/{id}/authentications).
+type CIFSAuthentication struct {
+	Name        string `json:"name,omitempty"`
+	EncodedName string `json:"encodedName,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Permission  string `json:"permission,omitempty"`
+}
+
+// NFSExport represents an NFS export (/storage/virtual-servers/{id}/nfs and /storage/filesystem-shares/nfs).
 type NFSExport struct {
-	ID                  FlexID `json:"id,omitempty"`
-	ExportID            FlexID `json:"exportId,omitempty"`
-	Name                string `json:"name,omitempty"`
-	ExportName          string `json:"exportName,omitempty"`
-	Path                string `json:"path,omitempty"`
-	ExportPath          string `json:"exportPath,omitempty"`
-	FilesystemID        FlexID `json:"filesystemId,omitempty"`
-	FilesystemLabel     string `json:"filesystemLabel,omitempty"`
-	EVSId               FlexID `json:"evsId,omitempty"`
-	VirtualServerID     FlexID `json:"virtualServerId,omitempty"`
-	AccessConfiguration string `json:"accessConfiguration,omitempty"`
-	AccessConfig        string `json:"accessConfig,omitempty"`
-	ReadOnly            bool   `json:"readOnly,omitempty"`
-	Status              string `json:"status,omitempty"`
+	ObjectID            FlexID         `json:"objectId,omitempty"`
+	ID                  FlexID         `json:"id,omitempty"`
+	ExportID            FlexID         `json:"exportId,omitempty"`
+	Name                string         `json:"name,omitempty"`
+	ExportName          string         `json:"exportName,omitempty"`
+	Path                string         `json:"path,omitempty"`
+	FilesystemPath      string         `json:"filesystemPath,omitempty"`
+	ExportPath          string         `json:"exportPath,omitempty"`
+	FilesystemID        FlexID         `json:"filesystemId,omitempty"`
+	FilesystemLabel     string         `json:"filesystemLabel,omitempty"`
+	EVSId               FlexID         `json:"evsId,omitempty"`
+	VirtualServerID     FlexID         `json:"virtualServerId,omitempty"`
+	AccessConfiguration string         `json:"accessConfiguration,omitempty"`
+	AccessConfig        string         `json:"accessConfig,omitempty"`
+	ReadOnly            bool           `json:"readOnly,omitempty"`
+	Status              string         `json:"status,omitempty"`
+	Settings            *ShareSettings `json:"settings,omitempty"`
 }
 
-func (e NFSExport) CanonicalID() string   { return firstNonEmpty(e.ExportID.String(), e.ID.String(), e.CanonicalName()) }
+func (e NFSExport) CanonicalID() string {
+	return firstNonEmpty(e.ObjectID.String(), e.ExportID.String(), e.ID.String(), e.CanonicalName())
+}
 func (e NFSExport) CanonicalName() string { return firstNonEmpty(e.Name, e.ExportName) }
-func (e NFSExport) CanonicalPath() string { return firstNonEmpty(e.ExportPath, e.Path) }
-func (e NFSExport) CanonicalEVS() string  { return firstNonEmpty(e.EVSId.String(), e.VirtualServerID.String()) }
-func (e NFSExport) CanonicalFS() string   { return firstNonEmpty(e.FilesystemLabel, e.FilesystemID.String()) }
+func (e NFSExport) CanonicalPath() string {
+	return firstNonEmpty(e.Path, e.FilesystemPath, e.ExportPath)
+}
+func (e NFSExport) CanonicalEVS() string {
+	return firstNonEmpty(e.VirtualServerID.String(), e.EVSId.String())
+}
+func (e NFSExport) CanonicalFS() string {
+	return firstNonEmpty(e.FilesystemLabel, e.FilesystemID.String())
+}
 func (e NFSExport) CanonicalAccess() string {
-	return firstNonEmpty(e.AccessConfiguration, e.AccessConfig)
+	if e.Settings != nil && e.Settings.AccessConfig != "" {
+		return e.Settings.AccessConfig
+	}
+	return firstNonEmpty(e.AccessConfig, e.AccessConfiguration)
 }
 
-// Snapshot represents a filesystem snapshot (/storage/snapshots).
+// Snapshot represents a filesystem snapshot (/storage/filesystem-snapshots).
 type Snapshot struct {
-	ID              FlexID    `json:"id,omitempty"`
-	SnapshotID      FlexID    `json:"snapshotId,omitempty"`
-	Name            string    `json:"name,omitempty"`
-	SnapshotName    string    `json:"snapshotName,omitempty"`
-	FilesystemID    FlexID    `json:"filesystemId,omitempty"`
-	FilesystemLabel string    `json:"filesystemLabel,omitempty"`
-	CreationTime    string    `json:"creationTime,omitempty"`
-	CreatedAt       string    `json:"createdAt,omitempty"`
-	ExpirationTime  string    `json:"expirationTime,omitempty"`
-	Status          string    `json:"status,omitempty"`
-	Type            string    `json:"type,omitempty"`
-	UsedBytes       FlexInt64 `json:"usedCapacity,omitempty"`
+	ObjectID          FlexID    `json:"objectId,omitempty"`
+	ID                FlexID    `json:"id,omitempty"`
+	SnapshotID        FlexID    `json:"snapshotId,omitempty"`
+	DisplayName       string    `json:"displayName,omitempty"`
+	Name              string    `json:"name,omitempty"`
+	SnapshotName      string    `json:"snapshotName,omitempty"`
+	FilesystemID      FlexID    `json:"filesystemId,omitempty"`
+	FilesystemLabel   string    `json:"filesystemLabel,omitempty"`
+	AppSearchID       string    `json:"appSearchId,omitempty"`
+	CreationTime      string    `json:"creationTime,omitempty"`
+	CreatedAt         string    `json:"createdAt,omitempty"`
+	ExpirationTime    string    `json:"expirationTime,omitempty"`
+	RetentionInterval FlexInt64 `json:"retentionInterval,omitempty"`
+	Status            string    `json:"status,omitempty"`
+	Type              string    `json:"type,omitempty"`
+	UsedBytes         FlexInt64 `json:"usedCapacity,omitempty"`
 }
 
-func (s Snapshot) CanonicalID() string   { return firstNonEmpty(s.SnapshotID.String(), s.ID.String(), s.CanonicalName()) }
-func (s Snapshot) CanonicalName() string { return firstNonEmpty(s.Name, s.SnapshotName) }
-func (s Snapshot) CanonicalFS() string   { return firstNonEmpty(s.FilesystemLabel, s.FilesystemID.String()) }
+func (s Snapshot) CanonicalID() string {
+	return firstNonEmpty(s.ObjectID.String(), s.SnapshotID.String(), s.ID.String(), s.CanonicalName())
+}
+func (s Snapshot) CanonicalName() string { return firstNonEmpty(s.DisplayName, s.Name, s.SnapshotName) }
+func (s Snapshot) CanonicalFS() string {
+	return firstNonEmpty(s.FilesystemLabel, s.FilesystemID.String())
+}
 func (s Snapshot) CanonicalTime() string { return firstNonEmpty(s.CreationTime, s.CreatedAt) }
 
-// VirtualVolume represents an HNAS virtual volume (V-VOL) (/storage/virtual-volumes).
+// VirtualVolume represents an HNAS virtual volume (V-VOL).
 type VirtualVolume struct {
-	ID              FlexID `json:"id,omitempty"`
-	VirtualVolumeID FlexID `json:"virtualVolumeId,omitempty"`
-	Name            string `json:"name,omitempty"`
-	Path            string `json:"path,omitempty"`
-	FilesystemID    FlexID `json:"filesystemId,omitempty"`
-	FilesystemLabel string `json:"filesystemLabel,omitempty"`
-	EVSId           FlexID `json:"evsId,omitempty"`
-	VirtualServerID FlexID `json:"virtualServerId,omitempty"`
-	Status          string `json:"status,omitempty"`
-	QuotaEnabled    bool   `json:"quotaEnabled,omitempty"`
+	ObjectID          FlexID   `json:"objectId,omitempty"`
+	ID                FlexID   `json:"id,omitempty"`
+	VirtualVolumeID   FlexID   `json:"virtualVolumeId,omitempty"`
+	Name              string   `json:"name,omitempty"`
+	VirtualVolumeName string   `json:"virtualVolumeName,omitempty"`
+	Path              string   `json:"path,omitempty"`
+	FilesystemPath    string   `json:"filesystemPath,omitempty"`
+	FilesystemID      FlexID   `json:"filesystemId,omitempty"`
+	FilesystemLabel   string   `json:"filesystemLabel,omitempty"`
+	EVSId             FlexID   `json:"evsId,omitempty"`
+	VirtualServerID   FlexID   `json:"virtualServerId,omitempty"`
+	Emails            []string `json:"emails,omitempty"`
+	Status            string   `json:"status,omitempty"`
+	QuotaEnabled      bool     `json:"quotaEnabled,omitempty"`
 }
 
 func (v VirtualVolume) CanonicalID() string {
-	return firstNonEmpty(v.VirtualVolumeID.String(), v.ID.String(), v.Name)
+	return firstNonEmpty(v.ObjectID.String(), v.VirtualVolumeID.String(), v.ID.String(), v.CanonicalName())
 }
-func (v VirtualVolume) CanonicalFS() string  { return firstNonEmpty(v.FilesystemLabel, v.FilesystemID.String()) }
-func (v VirtualVolume) CanonicalEVS() string { return firstNonEmpty(v.EVSId.String(), v.VirtualServerID.String()) }
+func (v VirtualVolume) CanonicalName() string { return firstNonEmpty(v.Name, v.VirtualVolumeName) }
+func (v VirtualVolume) CanonicalPath() string { return firstNonEmpty(v.Path, v.FilesystemPath) }
+func (v VirtualVolume) CanonicalFS() string {
+	return firstNonEmpty(v.FilesystemLabel, v.FilesystemID.String())
+}
+func (v VirtualVolume) CanonicalEVS() string {
+	return firstNonEmpty(v.VirtualServerID.String(), v.EVSId.String())
+}
 
-// Quota represents a filesystem or virtual volume quota (/storage/quotas).
+// QuotaThreshold represents diskUsageThreshold / fileCountThreshold in HNAS v8/v9 quotas.
+type QuotaThreshold struct {
+	Limit   FlexInt64 `json:"limit,omitempty"`
+	IsHard  bool      `json:"isHard,omitempty"`
+	Warning int       `json:"warning,omitempty"`
+	Severe  int       `json:"severe,omitempty"`
+	Reset   int       `json:"reset,omitempty"`
+}
+
+// QuotaDetails captures nested "quota" object in HNAS v8/v9 quota responses.
+type QuotaDetails struct {
+	LogEvent           bool            `json:"logEvent,omitempty"`
+	DiskUsageThreshold *QuotaThreshold `json:"diskUsageThreshold,omitempty"`
+	FileCountThreshold *QuotaThreshold `json:"fileCountThreshold,omitempty"`
+	DiskUsage          FlexInt64       `json:"diskUsage,omitempty"`
+	FileCount          FlexInt64       `json:"fileCount,omitempty"`
+}
+
+// Quota represents a filesystem or virtual volume quota.
 type Quota struct {
-	ID              FlexID    `json:"id,omitempty"`
-	QuotaID         FlexID    `json:"quotaId,omitempty"`
-	Type            string    `json:"type,omitempty"`
-	Target          string    `json:"target,omitempty"`
-	TargetName      string    `json:"targetName,omitempty"`
-	FilesystemID    FlexID    `json:"filesystemId,omitempty"`
-	VirtualVolumeID FlexID    `json:"virtualVolumeId,omitempty"`
-	UsageBytes      FlexInt64 `json:"usage,omitempty"`
-	UsedBytes       FlexInt64 `json:"usedCapacity,omitempty"`
-	LimitBytes      FlexInt64 `json:"limit,omitempty"`
-	HardLimitBytes  FlexInt64 `json:"hardLimit,omitempty"`
-	WarningBytes    FlexInt64 `json:"warningThreshold,omitempty"`
-	SoftLimitBytes  FlexInt64 `json:"softLimit,omitempty"`
-	Status          string    `json:"status,omitempty"`
+	ObjectID        FlexID        `json:"objectId,omitempty"`
+	QuotaObjectID   FlexID        `json:"quotaObjectId,omitempty"`
+	ID              FlexID        `json:"id,omitempty"`
+	QuotaID         FlexID        `json:"quotaId,omitempty"`
+	Type            string        `json:"type,omitempty"`
+	TargetType      string        `json:"targetType,omitempty"`
+	Target          string        `json:"target,omitempty"`
+	TargetName      string        `json:"targetName,omitempty"`
+	FilesystemID    FlexID        `json:"filesystemId,omitempty"`
+	VirtualVolumeID FlexID        `json:"virtualVolumeId,omitempty"`
+	UsageBytes      FlexInt64     `json:"usage,omitempty"`
+	UsedBytes       FlexInt64     `json:"usedCapacity,omitempty"`
+	LimitBytes      FlexInt64     `json:"limit,omitempty"`
+	HardLimitBytes  FlexInt64     `json:"hardLimit,omitempty"`
+	WarningBytes    FlexInt64     `json:"warningThreshold,omitempty"`
+	SoftLimitBytes  FlexInt64     `json:"softLimit,omitempty"`
+	Status          string        `json:"status,omitempty"`
+	Quota           *QuotaDetails `json:"quota,omitempty"`
 }
 
-func (q Quota) CanonicalID() string     { return firstNonEmpty(q.QuotaID.String(), q.ID.String()) }
-func (q Quota) CanonicalTarget() string { return firstNonEmpty(q.TargetName, q.Target, q.VirtualVolumeID.String()) }
+func (q Quota) CanonicalID() string {
+	return firstNonEmpty(q.ObjectID.String(), q.QuotaObjectID.String(), q.QuotaID.String(), q.ID.String())
+}
+func (q Quota) CanonicalType() string { return firstNonEmpty(q.TargetType, q.Type) }
+func (q Quota) CanonicalTarget() string {
+	return firstNonEmpty(q.TargetName, q.Target, q.VirtualVolumeID.String())
+}
 func (q Quota) CanonicalUsed() int64 {
+	if q.Quota != nil && q.Quota.DiskUsage > 0 {
+		return int64(q.Quota.DiskUsage)
+	}
 	if q.UsageBytes > 0 {
 		return int64(q.UsageBytes)
 	}
 	return int64(q.UsedBytes)
 }
 func (q Quota) CanonicalLimit() int64 {
+	if q.Quota != nil && q.Quota.DiskUsageThreshold != nil && q.Quota.DiskUsageThreshold.Limit > 0 {
+		return int64(q.Quota.DiskUsageThreshold.Limit)
+	}
 	if q.LimitBytes > 0 {
 		return int64(q.LimitBytes)
 	}
@@ -625,23 +759,31 @@ func (q Quota) CanonicalLimit() int64 {
 
 // SystemDrive represents a backend system drive / LUN (/storage/system-drives).
 type SystemDrive struct {
-	ID            FlexID    `json:"id,omitempty"`
-	SystemDriveID FlexID    `json:"systemDriveId,omitempty"`
-	Label         string    `json:"label,omitempty"`
-	Name          string    `json:"name,omitempty"`
-	Status        string    `json:"status,omitempty"`
-	SpanID        FlexID    `json:"spanId,omitempty"`
-	SpanLabel     string    `json:"spanLabel,omitempty"`
-	CapacityBytes FlexInt64 `json:"capacity,omitempty"`
-	Tier          string    `json:"tier,omitempty"`
-	Vendor        string    `json:"vendor,omitempty"`
-	Model         string    `json:"model,omitempty"`
-	SerialNumber  string    `json:"serialNumber,omitempty"`
+	ObjectID                FlexID    `json:"objectId,omitempty"`
+	ID                      FlexID    `json:"id,omitempty"`
+	SystemDriveID           FlexID    `json:"systemDriveId,omitempty"`
+	Label                   string    `json:"label,omitempty"`
+	Name                    string    `json:"name,omitempty"`
+	Status                  string    `json:"status,omitempty"`
+	SpanID                  FlexID    `json:"spanId,omitempty"`
+	StoragePoolID           FlexID    `json:"storagePoolId,omitempty"`
+	SpanLabel               string    `json:"spanLabel,omitempty"`
+	CapacityBytes           FlexInt64 `json:"capacity,omitempty"`
+	Tier                    string    `json:"tier,omitempty"`
+	Vendor                  string    `json:"vendor,omitempty"`
+	Model                   string    `json:"model,omitempty"`
+	SerialNumber            string    `json:"serialNumber,omitempty"`
+	IsAssignedToStoragePool *bool     `json:"isAssignedToStoragePool,omitempty"`
+	IsAccessAllowed         *bool     `json:"isAccessAllowed,omitempty"`
 }
 
-func (d SystemDrive) CanonicalID() string   { return firstNonEmpty(d.SystemDriveID.String(), d.ID.String()) }
+func (d SystemDrive) CanonicalID() string {
+	return firstNonEmpty(d.SystemDriveID.String(), d.ObjectID.String(), d.ID.String())
+}
 func (d SystemDrive) CanonicalName() string { return firstNonEmpty(d.Label, d.Name) }
-func (d SystemDrive) CanonicalPool() string { return firstNonEmpty(d.SpanLabel, d.SpanID.String()) }
+func (d SystemDrive) CanonicalPool() string {
+	return firstNonEmpty(d.SpanLabel, d.StoragePoolID.String(), d.SpanID.String())
+}
 
 // Event represents an HNAS system event / log entry.
 type Event struct {

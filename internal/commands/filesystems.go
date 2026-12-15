@@ -17,9 +17,10 @@ func newFilesystemsCmd(app *App) *cli.Command {
 		Short:   "Manage HNAS filesystems",
 	}
 
-	var listEVS string
+	var listEVS, listLabel string
 	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
-	listFlags.StringVar(&listEVS, "evs", "", "Filter by EVS / virtual server ID")
+	listFlags.StringVar(&listEVS, "evs", "", "Filter by virtual server (EVS) ID")
+	listFlags.StringVar(&listLabel, "label", "", "Filter by filesystem label")
 	listCmd := &cli.Command{
 		Name:    "list",
 		Aliases: []string{"ls"},
@@ -36,7 +37,7 @@ func newFilesystemsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			items, resp, err := client.ListFilesystems(ctx, listEVS)
+			items, resp, err := client.ListFilesystems(ctx, listEVS, listLabel)
 			if err != nil {
 				return err
 			}
@@ -161,13 +162,13 @@ func newFilesystemsCmd(app *App) *cli.Command {
 
 			payload := map[string]any{
 				"label":           cLabel,
-				"spanId":          cPool,
+				"storagePoolId":   cPool,
 				"capacity":        capBytes,
 				"thinProvisioned": cThin,
 				"dedupEnabled":    cDedup,
 			}
 			if cEVS != "" {
-				payload["evsId"] = cEVS
+				payload["virtualServerId"] = cEVS
 			}
 			if cFormat != "" {
 				payload["format"] = cFormat

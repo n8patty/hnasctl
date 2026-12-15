@@ -4,6 +4,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/n8patty/hnasctl/internal/cli"
 	"github.com/n8patty/hnasctl/internal/output"
@@ -13,17 +15,18 @@ func newExportsCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
 		Name:    "exports",
 		Aliases: []string{"export", "nfs"},
-		Short:   "Manage NFS exports",
+		Short:   "Manage NFS exports (via /storage/virtual-servers/{id}/nfs and /storage/filesystem-shares/nfs)",
 	}
 
-	var listEVS, listFS string
+	var listEVS, listFS, listName string
 	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
-	listFlags.StringVar(&listEVS, "evs", "", "Filter by EVS ID")
-	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID")
+	listFlags.StringVar(&listEVS, "evs", "", "Filter by virtual server (EVS) ID (omit to query all EVSs concurrently)")
+	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID or label")
+	listFlags.StringVar(&listName, "name", "", "Filter by exact export name")
 	listCmd := &cli.Command{
 		Name:    "list",
 		Aliases: []string{"ls"},
-		Short:   "List NFS exports",
+		Short:   "List NFS exports (concurrently across all EVSs if --evs is omitted)",
 		Flags:   listFlags,
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
@@ -36,9 +39,13 @@ func newExportsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			items, resp, err := client.ListNFSExports(ctx, listEVS, listFS)
+			items, resp, err := client.ListNFSExports(ctx, listEVS, listFS, listName, app.Concurrency)
 			if err != nil {
 				return err
+			}
+			var rawJSON []byte
+			if resp != nil {
+				rawJSON = resp.Body
 			}
 			rows := make([][]string, 0, len(items))
 			wideRows := make([][]string, 0, len(items))
@@ -51,26 +58,30 @@ func newExportsCmd(app *App) *cli.Command {
 					output.Dash(e.CanonicalEVS()),
 					output.Dash(e.CanonicalFS()),
 					output.Dash(e.CanonicalPath()),
-					output.BoolYN(e.ReadOnly),
+					output.Dash(e.CanonicalAccess()),
 				})
+				snapOpt := ""
+				if e.Settings != nil {
+					snapOpt = e.Settings.SnapshotOption
+				}
 				wideRows = append(wideRows, []string{
 					output.Dash(e.CanonicalID()),
 					output.Dash(e.CanonicalName()),
 					output.Dash(e.CanonicalEVS()),
 					output.Dash(e.CanonicalFS()),
 					output.Dash(e.CanonicalPath()),
-					output.BoolYN(e.ReadOnly),
-					output.Dash(e.Status),
 					output.Dash(e.CanonicalAccess()),
+					output.Dash(snapOpt),
+					output.Dash(e.Status),
 				})
 			}
 			return output.Write(app.Stdout, opts, output.TableSpec{
-				Headers:     []string{"ID", "NAME", "EVS", "FILESYSTEM", "PATH", "RO"},
-				WideHeaders: []string{"ID", "NAME", "EVS", "FILESYSTEM", "PATH", "RO", "STATUS", "ACCESS"},
+				Headers:     []string{"OBJECT ID", "NAME", "EVS", "FILESYSTEM", "PATH", "ACCESS"},
+				WideHeaders: []string{"OBJECT ID", "NAME", "EVS", "FILESYSTEM", "PATH", "ACCESS", "SNAPSHOT OPT", "STATUS"},
 				Rows:        rows,
 				WideRows:    wideRows,
 				IDs:         ids,
-				RawJSON:     resp.Body,
+				RawJSON:     rawJSON,
 				Data:        items,
 			})
 		},
@@ -78,10 +89,10 @@ func newExportsCmd(app *App) *cli.Command {
 
 	getCmd := &cli.Command{
 		Name:  "get",
-		Use:   "get <export-id>",
-		Short: "Get details for an NFS export",
+		Use:   "get <export-object-id>",
+		Short: "Get details for an NFS export by objectId",
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "export-id")
+			id, err := requireArg(args, "export-object-id")
 			if err != nil {
 				return err
 			}
@@ -99,34 +110,44 @@ func newExportsCmd(app *App) *cli.Command {
 			if err != nil {
 				return err
 			}
+			snapOpt := ""
+			readCache := ""
+			if e.Settings != nil {
+				snapOpt = e.Settings.SnapshotOption
+				readCache = e.Settings.LocalReadCacheOption
+			}
 			pairs := [][2]string{
-				{"Export ID", output.Dash(e.CanonicalID())},
+				{"Object ID", output.Dash(e.CanonicalID())},
 				{"Name", output.Dash(e.CanonicalName())},
 				{"EVS", output.Dash(e.CanonicalEVS())},
 				{"Filesystem", output.Dash(e.CanonicalFS())},
-				{"Export Path", output.Dash(e.CanonicalPath())},
-				{"Read Only", output.BoolYN(e.ReadOnly)},
+				{"Filesystem Path", output.Dash(e.CanonicalPath())},
 				{"Access Config", output.Dash(e.CanonicalAccess())},
+				{"Snapshot Option", output.Dash(snapOpt)},
+				{"Local Read Cache", output.Dash(readCache)},
 				{"Status", output.Dash(e.Status)},
 			}
 			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, e)
 		},
 	}
 
-	var cName, cFS, cPath, cEVS, cAccess string
-	var cRO, cWait bool
+	var cName, cFS, cPath, cEVS, cAccess, cSnapOpt, cReadCache string
+	var cEnsurePath, cIgnoreOverlap, cWait bool
 	cFlags := flag.NewFlagSet("create", flag.ContinueOnError)
 	cFlags.StringVar(&cName, "name", "", "Export name (required)")
-	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID (required)")
-	cFlags.StringVar(&cPath, "path", "/", "Exported path within filesystem")
-	cFlags.StringVar(&cEVS, "evs", "", "EVS ID")
+	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID / objectId (required)")
+	cFlags.StringVar(&cPath, "path", "/", "Exported path within filesystem (UNIX format e.g. /app)")
+	cFlags.StringVar(&cEVS, "evs", "", "Virtual server (EVS) ID (auto-detected from filesystem if omitted)")
 	cFlags.StringVar(&cAccess, "access", "", "NFS client access rule (e.g. '10.0.0.0/24(rw,no_root_squash)')")
-	cFlags.BoolVar(&cRO, "read-only", false, "Export read-only")
+	cFlags.StringVar(&cSnapOpt, "snapshot-option", "SHOW_AND_ALLOW_ACCESS", "Snapshot visibility option")
+	cFlags.StringVar(&cReadCache, "local-read-cache", "DISABLED", "Local read cache option")
+	cFlags.BoolVar(&cEnsurePath, "ensure-path", true, "Create directory path if it does not exist")
+	cFlags.BoolVar(&cIgnoreOverlap, "ignore-overlap", true, "Ignore overlapping export paths")
 	cFlags.BoolVar(&cWait, "wait", false, "Wait for async job completion")
 	createCmd := &cli.Command{
 		Name:    "create",
-		Short:   "Create an NFS export",
-		Example: `hnasctl exports create --name /exports/app --fs fs-1 --evs 1 --path /app --access "10.0.0.0/24(rw)"`,
+		Short:   "Create an NFS export (POST /storage/filesystem-shares/nfs)",
+		Example: `hnasctl exports create --name /exports/app --fs <fs-id> --evs 1 --path /app --access "10.0.0.0/24(rw)"`,
 		Flags:   cFlags,
 		Run: func(ctx context.Context, args []string) error {
 			if cName == "" || cFS == "" {
@@ -138,17 +159,37 @@ func newExportsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
+			evsVal := cEVS
+			if evsVal == "" {
+				fsInfo, _, err := client.GetFilesystem(ctx, cFS)
+				if err != nil {
+					return fmt.Errorf("auto-detect virtualServerId from filesystem %q (pass --evs explicitly): %w", cFS, err)
+				}
+				evsVal = fsInfo.CanonicalEVS()
+				if evsVal == "" {
+					return fmt.Errorf("filesystem %q has no virtualServerId; pass --evs explicitly", cFS)
+				}
+			}
+
+			var vsField any = evsVal
+			if n, err := strconv.Atoi(evsVal); err == nil {
+				vsField = n
+			}
+
+			exportName := strings.TrimPrefix(cName, "/")
 			payload := map[string]any{
-				"name":         cName,
-				"filesystemId": cFS,
-				"exportPath":   cPath,
-				"readOnly":     cRO,
-			}
-			if cEVS != "" {
-				payload["evsId"] = cEVS
-			}
-			if cAccess != "" {
-				payload["accessConfiguration"] = cAccess
+				"virtualServerId":  vsField,
+				"name":             exportName,
+				"filesystemId":     cFS,
+				"filesystemPath":   cPath,
+				"ensurePathExists": cEnsurePath,
+				"ignoreOverlap":    cIgnoreOverlap,
+				"settings": map[string]any{
+					"accessConfig":                       cAccess,
+					"snapshotOption":                     cSnapOpt,
+					"localReadCacheOption":               cReadCache,
+					"transferToReplicationTargetSetting": "USE_FS_DEFAULT",
+				},
 			}
 			resp, err := client.CreateNFSExport(ctx, payload, cWait)
 			if err != nil {
@@ -158,31 +199,43 @@ func newExportsCmd(app *App) *cli.Command {
 		},
 	}
 
-	var uAccess string
-	var uRO, uROSet, uWait bool
+	var uAccess, uPath, uSnapOpt, uReadCache string
+	var uWait bool
 	uFlags := flag.NewFlagSet("update", flag.ContinueOnError)
-	uFlags.StringVar(&uAccess, "access", "", "Updated NFS client access rule")
-	uFlags.Var(&trackBoolFlag{target: &uRO, set: &uROSet}, "read-only", "Set read-only mode (true/false)")
+	uFlags.StringVar(&uPath, "path", "", "Updated filesystemPath")
+	uFlags.StringVar(&uAccess, "access", "", "Updated NFS client accessConfig")
+	uFlags.StringVar(&uSnapOpt, "snapshot-option", "", "Updated snapshotOption")
+	uFlags.StringVar(&uReadCache, "local-read-cache", "", "Updated localReadCacheOption")
 	uFlags.BoolVar(&uWait, "wait", false, "Wait for async job completion")
 	updateCmd := &cli.Command{
 		Name:  "update",
-		Use:   "update <export-id> [flags]",
-		Short: "Update an NFS export",
+		Use:   "update <export-object-id> [flags]",
+		Short: "Update an NFS export (PATCH /storage/filesystem-shares/nfs/{objectId})",
 		Flags: uFlags,
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "export-id")
+			id, err := requireArg(args, "export-object-id")
 			if err != nil {
 				return err
 			}
-			payload := map[string]any{}
+			settings := map[string]any{}
 			if uAccess != "" {
-				payload["accessConfiguration"] = uAccess
+				settings["accessConfig"] = uAccess
 			}
-			if uROSet {
-				payload["readOnly"] = uRO
+			if uSnapOpt != "" {
+				settings["snapshotOption"] = uSnapOpt
+			}
+			if uReadCache != "" {
+				settings["localReadCacheOption"] = uReadCache
+			}
+			payload := map[string]any{}
+			if uPath != "" {
+				payload["filesystemPath"] = uPath
+			}
+			if len(settings) > 0 {
+				payload["settings"] = settings
 			}
 			if len(payload) == 0 {
-				return fmt.Errorf("specify at least one field to update (--access or --read-only)")
+				return fmt.Errorf("specify at least one field to update (--path, --access, --snapshot-option, --local-read-cache)")
 			}
 			client, err := app.NewClient()
 			if err != nil {
@@ -205,11 +258,11 @@ func newExportsCmd(app *App) *cli.Command {
 	deleteCmd := &cli.Command{
 		Name:    "delete",
 		Aliases: []string{"rm"},
-		Use:     "delete <export-id> --yes",
-		Short:   "Delete an NFS export",
+		Use:     "delete <export-object-id> --yes",
+		Short:   "Delete an NFS export (DELETE /storage/filesystem-shares/nfs/{objectId})",
 		Flags:   delFlags,
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "export-id")
+			id, err := requireArg(args, "export-object-id")
 			if err != nil {
 				return err
 			}

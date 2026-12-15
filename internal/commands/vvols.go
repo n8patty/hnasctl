@@ -4,6 +4,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/n8patty/hnasctl/internal/cli"
 	"github.com/n8patty/hnasctl/internal/output"
@@ -16,13 +18,15 @@ func newVVolsCmd(app *App) *cli.Command {
 		Short:   "Manage virtual volumes (V-VOLs)",
 	}
 
-	var listFS string
+	var listEVS, listFS, listName string
 	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
-	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID")
+	listFlags.StringVar(&listEVS, "evs", "", "Filter by virtual server (EVS) ID")
+	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID (omit to query all filesystems concurrently)")
+	listFlags.StringVar(&listName, "name", "", "Filter by virtual volume name")
 	listCmd := &cli.Command{
 		Name:    "list",
 		Aliases: []string{"ls"},
-		Short:   "List virtual volumes",
+		Short:   "List virtual volumes (via /storage/filesystems/{id}/virtual-volumes)",
 		Flags:   listFlags,
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
@@ -35,7 +39,7 @@ func newVVolsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			items, resp, err := client.ListVirtualVolumes(ctx, listFS)
+			items, resp, err := client.ListVirtualVolumes(ctx, listEVS, listFS, listName, app.Concurrency)
 			if err != nil {
 				return err
 			}
@@ -45,16 +49,15 @@ func newVVolsCmd(app *App) *cli.Command {
 				ids = append(ids, v.CanonicalID())
 				rows = append(rows, []string{
 					output.Dash(v.CanonicalID()),
-					output.Dash(v.Name),
+					output.Dash(v.CanonicalName()),
 					output.Dash(v.CanonicalEVS()),
 					output.Dash(v.CanonicalFS()),
-					output.Dash(v.Path),
-					output.BoolYN(v.QuotaEnabled),
+					output.Dash(v.CanonicalPath()),
 					output.Dash(v.Status),
 				})
 			}
 			return output.Write(app.Stdout, opts, output.TableSpec{
-				Headers: []string{"ID", "NAME", "EVS", "FILESYSTEM", "PATH", "QUOTA", "STATUS"},
+				Headers: []string{"OBJECT ID", "NAME", "EVS", "FILESYSTEM", "PATH", "STATUS"},
 				Rows:    rows,
 				IDs:     ids,
 				RawJSON: resp.Body,
@@ -65,10 +68,10 @@ func newVVolsCmd(app *App) *cli.Command {
 
 	getCmd := &cli.Command{
 		Name:  "get",
-		Use:   "get <vvol-id>",
-		Short: "Get virtual volume details",
+		Use:   "get <vvol-object-id>",
+		Short: "Get virtual volume details by objectId",
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "vvol-id")
+			id, err := requireArg(args, "vvol-object-id")
 			if err != nil {
 				return err
 			}
@@ -87,28 +90,31 @@ func newVVolsCmd(app *App) *cli.Command {
 				return err
 			}
 			pairs := [][2]string{
-				{"V-VOL ID", output.Dash(v.CanonicalID())},
-				{"Name", output.Dash(v.Name)},
+				{"Object ID", output.Dash(v.CanonicalID())},
+				{"Name", output.Dash(v.CanonicalName())},
 				{"EVS", output.Dash(v.CanonicalEVS())},
 				{"Filesystem", output.Dash(v.CanonicalFS())},
-				{"Path", output.Dash(v.Path)},
-				{"Quota Enabled", output.BoolYN(v.QuotaEnabled)},
+				{"Path", output.Dash(v.CanonicalPath())},
+				{"Emails", output.Dash(strings.Join(v.Emails, ", "))},
 				{"Status", output.Dash(v.Status)},
 			}
 			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, v)
 		},
 	}
 
-	var cName, cFS, cPath string
-	var cWait bool
+	var cName, cFS, cEVS, cPath, cEmails string
+	var cCreatePath, cWait bool
 	cFlags := flag.NewFlagSet("create", flag.ContinueOnError)
 	cFlags.StringVar(&cName, "name", "", "Virtual volume name (required)")
-	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID (required)")
-	cFlags.StringVar(&cPath, "path", "", "Path within filesystem (required)")
+	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID / objectId (required)")
+	cFlags.StringVar(&cEVS, "evs", "", "Virtual server (EVS) ID (auto-detected from filesystem if omitted)")
+	cFlags.StringVar(&cPath, "path", "", "Filesystem path for V-VOL root (required)")
+	cFlags.StringVar(&cEmails, "emails", "", "Comma-separated contact emails")
+	cFlags.BoolVar(&cCreatePath, "create-path", true, "Create filesystemPath if it does not exist")
 	cFlags.BoolVar(&cWait, "wait", false, "Wait for async job completion")
 	createCmd := &cli.Command{
 		Name:  "create",
-		Short: "Create a virtual volume",
+		Short: "Create a virtual volume (POST /storage/virtual-volumes)",
 		Flags: cFlags,
 		Run: func(ctx context.Context, args []string) error {
 			if cName == "" || cFS == "" || cPath == "" {
@@ -119,10 +125,39 @@ func newVVolsCmd(app *App) *cli.Command {
 				return err
 			}
 			defer client.CloseIdleConnections()
+
+			evsVal := cEVS
+			if evsVal == "" {
+				fsInfo, _, err := client.GetFilesystem(ctx, cFS)
+				if err != nil {
+					return fmt.Errorf("auto-detect virtualServerId from filesystem %q (pass --evs explicitly): %w", cFS, err)
+				}
+				evsVal = fsInfo.CanonicalEVS()
+				if evsVal == "" {
+					return fmt.Errorf("filesystem %q has no virtualServerId; pass --evs explicitly", cFS)
+				}
+			}
+			var vsField any = evsVal
+			if n, err := strconv.Atoi(evsVal); err == nil {
+				vsField = n
+			}
+
+			emails := []string{}
+			if strings.TrimSpace(cEmails) != "" {
+				for _, em := range strings.Split(cEmails, ",") {
+					if t := strings.TrimSpace(em); t != "" {
+						emails = append(emails, t)
+					}
+				}
+			}
+
 			resp, err := client.CreateVirtualVolume(ctx, map[string]any{
-				"name":         cName,
-				"filesystemId": cFS,
-				"path":         cPath,
+				"virtualServerId":       vsField,
+				"filesystemId":          cFS,
+				"virtualVolumeName":     cName,
+				"filesystemPath":        cPath,
+				"createPathIfNotExists": cCreatePath,
+				"emails":                emails,
 			}, cWait)
 			if err != nil {
 				return err
@@ -139,11 +174,11 @@ func newVVolsCmd(app *App) *cli.Command {
 	deleteCmd := &cli.Command{
 		Name:    "delete",
 		Aliases: []string{"rm"},
-		Use:     "delete <vvol-id> --yes",
-		Short:   "Delete a virtual volume",
+		Use:     "delete <vvol-object-id> --yes",
+		Short:   "Delete a virtual volume (DELETE /storage/virtual-volumes/{objectId})",
 		Flags:   delFlags,
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "vvol-id")
+			id, err := requireArg(args, "vvol-object-id")
 			if err != nil {
 				return err
 			}

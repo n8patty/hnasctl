@@ -13,7 +13,7 @@
   - Optional `httptrace` latency diagnostics (`--timing` / `-v`) with API key redaction (`****1234`)
   - Async HTTP `202 Accepted` job polling (`--wait`)
   - 64 KiB buffered output writers for fast table, wide, JSON, compact JSON, NDJSON, CSV, TSV, and quiet ID rendering
-- **Multi-version HNAS resilience**: Supports API versions `v7`, `v8`, `v9` (`--api-version`), automatic path fallbacks (`/storage/storage-pools` ↔ `/storage/spans`, `/storage/cifs-shares` ↔ `/storage/shares`, `/storage/nfs-exports` ↔ `/storage/exports`), flexible numeric/string ID decoding, and a direct `raw` endpoint escape hatch.
+- **Multi-version HNAS resilience**: Supports API versions `v7`, `v8`, `v9` (`--api-version`), uses official HNAS REST routes (`/storage/virtual-servers/{id}/cifs`, `/storage/virtual-servers/{id}/nfs`, `/storage/filesystem-shares/{cifs|nfs}`, `/storage/filesystem-snapshots/{fsId}/null`, `/storage/filesystems/{fsId}/virtual-volumes`, `/storage/virtual-volumes/{objectId}/quotas`), fans out concurrently across EVSs/filesystems when cluster-wide listings are requested, and includes a direct `raw` endpoint escape hatch.
 - **Multi-cluster profiles**: Persists named cluster profiles in `~/.config/hnasctl/config.json` with strict `0600` permissions.
 
 ## Build & Install (Go 1.22+)
@@ -93,19 +93,24 @@ hnasctl fs mount fs-1
 hnasctl fs delete fs-1 --yes
 
 # SMB/CIFS Shares & NFS Exports
+hnasctl shares list                  # queries all EVSs concurrently via /storage/virtual-servers/{id}/cifs
 hnasctl shares list --evs 1
-hnasctl shares create --name finance --fs fs-1 --evs 1 --path /finance --comment "Finance Dept"
+hnasctl shares auth <share-object-id>
+hnasctl shares create --name finance --fs <fs-id> --evs 1 --path '\finance' --comment "Finance Dept"
+hnasctl exports list                 # queries all EVSs concurrently via /storage/virtual-servers/{id}/nfs
 hnasctl exports list --evs 1 -o wide
-hnasctl exports create --name /exports/app --fs fs-1 --evs 1 --path /app --access "10.0.0.0/24(rw)"
+hnasctl exports create --name /exports/app --fs <fs-id> --evs 1 --path /app --access "10.0.0.0/24(rw)"
 
 # Snapshots (including high-throughput parallel snapshots across all filesystems)
-hnasctl snapshots list --fs fs-1
-hnasctl snapshots create --fs fs-1 --name pre-upgrade
-hnasctl snapshots bulk-create --name nightly-20261212 --all --concurrency 16
+hnasctl snapshots list               # queries all filesystems concurrently via /storage/filesystem-snapshots/{fsId}/null
+hnasctl snapshots list --fs <fs-id>
+hnasctl snapshots create --fs <fs-id> --name pre-upgrade
+hnasctl snapshots bulk-create --name nightly-20261215 --all --concurrency 16
 
 # Virtual Volumes & Quotas
-hnasctl vvols list --fs fs-1
-hnasctl quotas create --fs fs-1 --type virtual-volume --target team-a --limit 500GiB --warning 400GiB
+hnasctl vvols list --fs <fs-id>
+hnasctl quotas list --vvol <vvol-object-id>
+hnasctl quotas create --vvol <vvol-object-id> --limit 500GiB --warning-pct 80 --severe-pct 90
 
 # Direct REST escape hatch (works with any endpoint/version)
 hnasctl raw GET /storage/nodes --timing

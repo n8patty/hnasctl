@@ -16,16 +16,17 @@ func newSnapshotsCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
 		Name:    "snapshots",
 		Aliases: []string{"snap", "snapshot"},
-		Short:   "Manage filesystem snapshots (including parallel bulk snapshots)",
+		Short:   "Manage filesystem snapshots (/storage/filesystem-snapshots)",
 	}
 
-	var listFS string
+	var listFS, listAppSearch string
 	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
-	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID")
+	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID (omit to query all filesystems concurrently)")
+	listFlags.StringVar(&listAppSearch, "app-search-id", "null", "Optional HNAS appSearchId filter")
 	listCmd := &cli.Command{
 		Name:    "list",
 		Aliases: []string{"ls"},
-		Short:   "List snapshots",
+		Short:   "List snapshots (concurrently across all filesystems if --fs is omitted)",
 		Flags:   listFlags,
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
@@ -38,7 +39,7 @@ func newSnapshotsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			items, resp, err := client.ListSnapshots(ctx, listFS)
+			items, resp, err := client.ListSnapshots(ctx, listFS, listAppSearch, app.Concurrency)
 			if err != nil {
 				return err
 			}
@@ -59,7 +60,7 @@ func newSnapshotsCmd(app *App) *cli.Command {
 					output.Dash(s.CanonicalID()),
 					output.Dash(s.CanonicalName()),
 					output.Dash(s.CanonicalFS()),
-					output.Dash(s.Type),
+					output.Dash(s.AppSearchID),
 					output.Dash(s.CanonicalTime()),
 					output.Dash(s.ExpirationTime),
 					output.Dash(s.Status),
@@ -67,8 +68,8 @@ func newSnapshotsCmd(app *App) *cli.Command {
 				})
 			}
 			return output.Write(app.Stdout, opts, output.TableSpec{
-				Headers:     []string{"ID", "NAME", "FILESYSTEM", "CREATED", "STATUS", "USED"},
-				WideHeaders: []string{"ID", "NAME", "FILESYSTEM", "TYPE", "CREATED", "EXPIRES", "STATUS", "USED"},
+				Headers:     []string{"OBJECT ID", "NAME", "FILESYSTEM", "CREATED", "STATUS", "USED"},
+				WideHeaders: []string{"OBJECT ID", "NAME", "FILESYSTEM", "APP SEARCH ID", "CREATED", "EXPIRES", "STATUS", "USED"},
 				Rows:        rows,
 				WideRows:    wideRows,
 				IDs:         ids,
@@ -80,10 +81,10 @@ func newSnapshotsCmd(app *App) *cli.Command {
 
 	getCmd := &cli.Command{
 		Name:  "get",
-		Use:   "get <snapshot-id>",
-		Short: "Get snapshot details",
+		Use:   "get <snapshot-object-id>",
+		Short: "Get snapshot details by objectId",
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "snapshot-id")
+			id, err := requireArg(args, "snapshot-object-id")
 			if err != nil {
 				return err
 			}
@@ -102,10 +103,10 @@ func newSnapshotsCmd(app *App) *cli.Command {
 				return err
 			}
 			pairs := [][2]string{
-				{"Snapshot ID", output.Dash(s.CanonicalID())},
-				{"Name", output.Dash(s.CanonicalName())},
+				{"Object ID", output.Dash(s.CanonicalID())},
+				{"Display Name", output.Dash(s.CanonicalName())},
 				{"Filesystem", output.Dash(s.CanonicalFS())},
-				{"Type", output.Dash(s.Type)},
+				{"App Search ID", output.Dash(s.AppSearchID)},
 				{"Created", output.Dash(s.CanonicalTime())},
 				{"Expires", output.Dash(s.ExpirationTime)},
 				{"Status", output.Dash(s.Status)},
@@ -115,16 +116,19 @@ func newSnapshotsCmd(app *App) *cli.Command {
 		},
 	}
 
-	var cFS, cName string
+	var cFS, cName, cAppSearch string
+	var cRetention int64
 	var cWait bool
 	cFlags := flag.NewFlagSet("create", flag.ContinueOnError)
-	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID (required)")
-	cFlags.StringVar(&cName, "name", "", "Snapshot name (required)")
+	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID / objectId (required)")
+	cFlags.StringVar(&cName, "name", "", "Snapshot displayName (required)")
+	cFlags.StringVar(&cAppSearch, "app-search-id", "", "Optional appSearchId tag")
+	cFlags.Int64Var(&cRetention, "retention", 0, "Optional retentionInterval (seconds)")
 	cFlags.BoolVar(&cWait, "wait", false, "Wait for async job completion")
 	createCmd := &cli.Command{
 		Name:    "create",
-		Short:   "Create a filesystem snapshot",
-		Example: `hnasctl snapshots create --fs fs-1 --name pre-upgrade-20261212`,
+		Short:   "Create a filesystem snapshot (POST /storage/filesystem-snapshots)",
+		Example: `hnasctl snapshots create --fs <fs-id> --name pre-upgrade-20261215`,
 		Flags:   cFlags,
 		Run: func(ctx context.Context, args []string) error {
 			if cFS == "" || cName == "" {
@@ -136,10 +140,17 @@ func newSnapshotsCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			resp, err := client.CreateSnapshot(ctx, map[string]any{
+			payload := map[string]any{
 				"filesystemId": cFS,
-				"name":         cName,
-			}, cWait)
+				"displayName":  cName,
+			}
+			if cAppSearch != "" {
+				payload["appSearchId"] = cAppSearch
+			}
+			if cRetention > 0 {
+				payload["retentionInterval"] = cRetention
+			}
+			resp, err := client.CreateSnapshot(ctx, payload, cWait)
 			if err != nil {
 				return err
 			}
@@ -147,18 +158,20 @@ func newSnapshotsCmd(app *App) *cli.Command {
 		},
 	}
 
-	// bulk-create: concurrently snapshot multiple (or all) filesystems using bounded worker pool
-	var bName, bFSList string
+	var bName, bFSList, bAppSearch string
+	var bRetention int64
 	var bAll, bWait bool
 	bFlags := flag.NewFlagSet("bulk-create", flag.ContinueOnError)
-	bFlags.StringVar(&bName, "name", "", "Snapshot name to create on each filesystem (required)")
+	bFlags.StringVar(&bName, "name", "", "Snapshot displayName to create on each filesystem (required)")
 	bFlags.StringVar(&bFSList, "fs", "", "Comma-separated list of filesystem IDs")
 	bFlags.BoolVar(&bAll, "all", false, "Snapshot all filesystems in the cluster")
+	bFlags.StringVar(&bAppSearch, "app-search-id", "", "Optional appSearchId tag")
+	bFlags.Int64Var(&bRetention, "retention", 0, "Optional retentionInterval (seconds)")
 	bFlags.BoolVar(&bWait, "wait", false, "Wait for async job completion")
 	bulkCmd := &cli.Command{
 		Name:    "bulk-create",
 		Short:   "Concurrently create snapshots across multiple or all filesystems",
-		Example: `hnasctl snapshots bulk-create --name nightly-20261212 --all --concurrency 12`,
+		Example: `hnasctl snapshots bulk-create --name nightly-20261215 --all --concurrency 12`,
 		Flags:   bFlags,
 		Run: func(ctx context.Context, args []string) error {
 			if bName == "" {
@@ -179,7 +192,7 @@ func newSnapshotsCmd(app *App) *cli.Command {
 
 			var targets []string
 			if bAll {
-				fses, _, err := client.ListFilesystems(ctx, "")
+				fses, _, err := client.ListFilesystems(ctx, "", "")
 				if err != nil {
 					return fmt.Errorf("list filesystems: %w", err)
 				}
@@ -209,10 +222,17 @@ func newSnapshotsCmd(app *App) *cli.Command {
 
 			res := pool.Map(ctx, targets, app.Concurrency, func(c context.Context, fsID string) (bulkResult, error) {
 				start := time.Now()
-				_, err := client.CreateSnapshot(c, map[string]any{
+				payload := map[string]any{
 					"filesystemId": fsID,
-					"name":         bName,
-				}, bWait)
+					"displayName":  bName,
+				}
+				if bAppSearch != "" {
+					payload["appSearchId"] = bAppSearch
+				}
+				if bRetention > 0 {
+					payload["retentionInterval"] = bRetention
+				}
+				_, err := client.CreateSnapshot(c, payload, bWait)
 				r := bulkResult{
 					FilesystemID: fsID,
 					SnapshotName: bName,
@@ -270,11 +290,11 @@ func newSnapshotsCmd(app *App) *cli.Command {
 	deleteCmd := &cli.Command{
 		Name:    "delete",
 		Aliases: []string{"rm"},
-		Use:     "delete <snapshot-id> --yes",
-		Short:   "Delete a snapshot",
+		Use:     "delete <snapshot-object-id> --yes",
+		Short:   "Delete a snapshot (DELETE /storage/filesystem-snapshots/{objectId})",
 		Flags:   delFlags,
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "snapshot-id")
+			id, err := requireArg(args, "snapshot-object-id")
 			if err != nil {
 				return err
 			}

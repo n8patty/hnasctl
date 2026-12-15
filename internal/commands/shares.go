@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"strconv"
 
 	"github.com/n8patty/hnasctl/internal/cli"
 	"github.com/n8patty/hnasctl/internal/output"
@@ -13,17 +14,18 @@ func newSharesCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
 		Name:    "shares",
 		Aliases: []string{"share", "cifs", "smb"},
-		Short:   "Manage SMB/CIFS shares",
+		Short:   "Manage SMB/CIFS shares (via /storage/virtual-servers/{id}/cifs and /storage/filesystem-shares/cifs)",
 	}
 
-	var listEVS, listFS string
+	var listEVS, listFS, listName string
 	listFlags := flag.NewFlagSet("list", flag.ContinueOnError)
-	listFlags.StringVar(&listEVS, "evs", "", "Filter by EVS ID")
-	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID")
+	listFlags.StringVar(&listEVS, "evs", "", "Filter by virtual server (EVS) ID (omit to query all EVSs concurrently)")
+	listFlags.StringVar(&listFS, "fs", "", "Filter by filesystem ID or label")
+	listFlags.StringVar(&listName, "name", "", "Filter by exact share name")
 	listCmd := &cli.Command{
 		Name:    "list",
 		Aliases: []string{"ls"},
-		Short:   "List SMB/CIFS shares",
+		Short:   "List SMB/CIFS shares (concurrently across all EVSs if --evs is omitted)",
 		Flags:   listFlags,
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
@@ -36,9 +38,13 @@ func newSharesCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			items, resp, err := client.ListCIFSShares(ctx, listEVS, listFS)
+			items, resp, err := client.ListCIFSShares(ctx, listEVS, listFS, listName, app.Concurrency)
 			if err != nil {
 				return err
+			}
+			var rawJSON []byte
+			if resp != nil {
+				rawJSON = resp.Body
 			}
 			rows := make([][]string, 0, len(items))
 			wideRows := make([][]string, 0, len(items))
@@ -50,28 +56,27 @@ func newSharesCmd(app *App) *cli.Command {
 					output.Dash(s.CanonicalName()),
 					output.Dash(s.CanonicalEVS()),
 					output.Dash(s.CanonicalFS()),
-					output.Dash(s.Path),
-					output.BoolYN(s.ReadOnly),
+					output.Dash(s.CanonicalPath()),
+					output.Dash(s.CanonicalComment()),
 				})
 				wideRows = append(wideRows, []string{
 					output.Dash(s.CanonicalID()),
 					output.Dash(s.CanonicalName()),
 					output.Dash(s.CanonicalEVS()),
 					output.Dash(s.CanonicalFS()),
-					output.Dash(s.Path),
-					output.BoolYN(s.ReadOnly),
-					output.Dash(s.CacheMode),
-					output.Dash(s.Status),
-					output.Dash(s.Comment),
+					output.Dash(s.CanonicalPath()),
+					output.Dash(s.CanonicalCache()),
+					output.Dash(s.CanonicalAccess()),
+					output.Dash(s.CanonicalComment()),
 				})
 			}
 			return output.Write(app.Stdout, opts, output.TableSpec{
-				Headers:     []string{"ID", "NAME", "EVS", "FILESYSTEM", "PATH", "RO"},
-				WideHeaders: []string{"ID", "NAME", "EVS", "FILESYSTEM", "PATH", "RO", "CACHE", "STATUS", "COMMENT"},
+				Headers:     []string{"OBJECT ID", "NAME", "EVS", "FILESYSTEM", "PATH", "COMMENT"},
+				WideHeaders: []string{"OBJECT ID", "NAME", "EVS", "FILESYSTEM", "PATH", "CACHE", "ACCESS", "COMMENT"},
 				Rows:        rows,
 				WideRows:    wideRows,
 				IDs:         ids,
-				RawJSON:     resp.Body,
+				RawJSON:     rawJSON,
 				Data:        items,
 			})
 		},
@@ -79,10 +84,10 @@ func newSharesCmd(app *App) *cli.Command {
 
 	getCmd := &cli.Command{
 		Name:  "get",
-		Use:   "get <share-id>",
-		Short: "Get details for a CIFS/SMB share",
+		Use:   "get <share-object-id>",
+		Short: "Get details for a CIFS/SMB share by objectId",
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "share-id")
+			id, err := requireArg(args, "share-object-id")
 			if err != nil {
 				return err
 			}
@@ -101,36 +106,85 @@ func newSharesCmd(app *App) *cli.Command {
 				return err
 			}
 			pairs := [][2]string{
-				{"Share ID", output.Dash(s.CanonicalID())},
+				{"Object ID", output.Dash(s.CanonicalID())},
 				{"Name", output.Dash(s.CanonicalName())},
 				{"EVS", output.Dash(s.CanonicalEVS())},
 				{"Filesystem", output.Dash(s.CanonicalFS())},
-				{"Path", output.Dash(s.Path)},
-				{"Read Only", output.BoolYN(s.ReadOnly)},
-				{"Cache Mode", output.Dash(s.CacheMode)},
-				{"Max Users", fmt.Sprintf("%d", s.MaxUsers)},
-				{"Status", output.Dash(s.Status)},
-				{"Comment", output.Dash(s.Comment)},
+				{"Path", output.Dash(s.CanonicalPath())},
+				{"Cache Option", output.Dash(s.CanonicalCache())},
+				{"Max Users", fmt.Sprintf("%d", s.CanonicalMaxUsers())},
+				{"Access Config", output.Dash(s.CanonicalAccess())},
+				{"Comment", output.Dash(s.CanonicalComment())},
 			}
 			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, s)
 		},
 	}
 
-	var cName, cFS, cPath, cEVS, cComment, cCache string
-	var cRO, cWait bool
+	authCmd := &cli.Command{
+		Name:    "auth",
+		Aliases: []string{"authentications", "acl"},
+		Use:     "auth <share-object-id>",
+		Short:   "List CIFS share authentications (permissions)",
+		Run: func(ctx context.Context, args []string) error {
+			id, err := requireArg(args, "share-object-id")
+			if err != nil {
+				return err
+			}
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+
+			items, resp, err := client.ListCIFSAuthentications(ctx, id)
+			if err != nil {
+				return err
+			}
+			rows := make([][]string, 0, len(items))
+			ids := make([]string, 0, len(items))
+			for _, a := range items {
+				ids = append(ids, a.Name)
+				rows = append(rows, []string{
+					output.Dash(a.Name),
+					output.Dash(a.Type),
+					output.Dash(a.Permission),
+					output.Dash(a.EncodedName),
+				})
+			}
+			return output.Write(app.Stdout, opts, output.TableSpec{
+				Headers: []string{"NAME", "TYPE", "PERMISSION", "ENCODED NAME"},
+				Rows:    rows,
+				IDs:     ids,
+				RawJSON: resp.Body,
+				Data:    items,
+			})
+		},
+	}
+
+	var cName, cFS, cPath, cEVS, cComment, cCache, cAccess, cSnapOpt string
+	var cEnsurePath, cABE, cWait bool
+	var cMaxUsers int
 	cFlags := flag.NewFlagSet("create", flag.ContinueOnError)
 	cFlags.StringVar(&cName, "name", "", "Share name (required)")
-	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID (required)")
-	cFlags.StringVar(&cPath, "path", "/", "Directory path inside filesystem")
-	cFlags.StringVar(&cEVS, "evs", "", "EVS ID")
+	cFlags.StringVar(&cFS, "fs", "", "Filesystem ID / objectId (required)")
+	cFlags.StringVar(&cPath, "path", "\\", "Directory path inside filesystem (Windows format e.g. \\finance)")
+	cFlags.StringVar(&cEVS, "evs", "", "Virtual server (EVS) ID (auto-detected from filesystem if omitted)")
 	cFlags.StringVar(&cComment, "comment", "", "Share comment/description")
-	cFlags.StringVar(&cCache, "cache-mode", "", "Offline cache mode")
-	cFlags.BoolVar(&cRO, "read-only", false, "Create read-only share")
+	cFlags.StringVar(&cAccess, "access", "", "Client access configuration")
+	cFlags.StringVar(&cCache, "cache-option", "MANUAL_CACHING_DOCS", "Cache option (e.g. MANUAL_CACHING_DOCS, AUTO_CACHING_DOCS, NO_CACHING)")
+	cFlags.StringVar(&cSnapOpt, "snapshot-option", "SHOW_AND_ALLOW_ACCESS", "Snapshot visibility option")
+	cFlags.IntVar(&cMaxUsers, "max-users", -1, "Max concurrent users (-1 for unlimited)")
+	cFlags.BoolVar(&cEnsurePath, "ensure-path", true, "Create directory path if it does not exist")
+	cFlags.BoolVar(&cABE, "abe", false, "Enable Access-Based Enumeration (ABE)")
 	cFlags.BoolVar(&cWait, "wait", false, "Wait for async job completion")
 	createCmd := &cli.Command{
 		Name:    "create",
-		Short:   "Create a new CIFS/SMB share",
-		Example: `hnasctl shares create --name finance --fs fs-1 --evs 1 --path /finance --comment "Finance Dept"`,
+		Short:   "Create a new CIFS/SMB share (POST /storage/filesystem-shares/cifs)",
+		Example: `hnasctl shares create --name finance --fs <fs-id> --evs 1 --path '\finance' --comment "Finance Dept"`,
 		Flags:   cFlags,
 		Run: func(ctx context.Context, args []string) error {
 			if cName == "" || cFS == "" {
@@ -142,20 +196,39 @@ func newSharesCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
+			evsVal := cEVS
+			if evsVal == "" {
+				fsInfo, _, err := client.GetFilesystem(ctx, cFS)
+				if err != nil {
+					return fmt.Errorf("auto-detect virtualServerId from filesystem %q (pass --evs explicitly): %w", cFS, err)
+				}
+				evsVal = fsInfo.CanonicalEVS()
+				if evsVal == "" {
+					return fmt.Errorf("filesystem %q has no virtualServerId; pass --evs explicitly", cFS)
+				}
+			}
+
+			var vsField any = evsVal
+			if n, err := strconv.Atoi(evsVal); err == nil {
+				vsField = n
+			}
+
 			payload := map[string]any{
-				"name":         cName,
-				"filesystemId": cFS,
-				"path":         cPath,
-				"readOnly":     cRO,
-			}
-			if cEVS != "" {
-				payload["evsId"] = cEVS
-			}
-			if cComment != "" {
-				payload["comment"] = cComment
-			}
-			if cCache != "" {
-				payload["cacheMode"] = cCache
+				"virtualServerId":  vsField,
+				"name":             cName,
+				"filesystemId":     cFS,
+				"filesystemPath":   cPath,
+				"ensurePathExists": cEnsurePath,
+				"settings": map[string]any{
+					"accessConfig":                       cAccess,
+					"snapshotOption":                     cSnapOpt,
+					"transferToReplicationTargetSetting": "USE_FS_DEFAULT",
+					"comment":                            cComment,
+					"cacheOption":                        cCache,
+					"maxConcurrentUsers":                 cMaxUsers,
+					"isABEEnabled":                       cABE,
+					"userHomeDirectoryMode":              "OFF",
+				},
 			}
 			resp, err := client.CreateCIFSShare(ctx, payload, cWait)
 			if err != nil {
@@ -165,35 +238,43 @@ func newSharesCmd(app *App) *cli.Command {
 		},
 	}
 
-	var uComment, uCache string
-	var uRO, uROSet, uWait bool
+	var uComment, uCache, uAccess, uPath string
+	var uWait bool
 	uFlags := flag.NewFlagSet("update", flag.ContinueOnError)
+	uFlags.StringVar(&uPath, "path", "", "Updated filesystemPath")
 	uFlags.StringVar(&uComment, "comment", "", "Updated comment")
-	uFlags.StringVar(&uCache, "cache-mode", "", "Updated cache mode")
-	uFlags.Var(&trackBoolFlag{target: &uRO, set: &uROSet}, "read-only", "Set read-only mode (true/false)")
+	uFlags.StringVar(&uCache, "cache-option", "", "Updated cacheOption")
+	uFlags.StringVar(&uAccess, "access", "", "Updated accessConfig")
 	uFlags.BoolVar(&uWait, "wait", false, "Wait for async job completion")
 	updateCmd := &cli.Command{
 		Name:  "update",
-		Use:   "update <share-id> [flags]",
-		Short: "Update a CIFS/SMB share",
+		Use:   "update <share-object-id> [flags]",
+		Short: "Update a CIFS/SMB share (PATCH /storage/filesystem-shares/cifs/{objectId})",
 		Flags: uFlags,
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "share-id")
+			id, err := requireArg(args, "share-object-id")
 			if err != nil {
 				return err
 			}
-			payload := map[string]any{}
+			settings := map[string]any{}
 			if uComment != "" {
-				payload["comment"] = uComment
+				settings["comment"] = uComment
 			}
 			if uCache != "" {
-				payload["cacheMode"] = uCache
+				settings["cacheOption"] = uCache
 			}
-			if uROSet {
-				payload["readOnly"] = uRO
+			if uAccess != "" {
+				settings["accessConfig"] = uAccess
+			}
+			payload := map[string]any{}
+			if uPath != "" {
+				payload["filesystemPath"] = uPath
+			}
+			if len(settings) > 0 {
+				payload["settings"] = settings
 			}
 			if len(payload) == 0 {
-				return fmt.Errorf("specify at least one field to update (--comment, --cache-mode, --read-only)")
+				return fmt.Errorf("specify at least one field to update (--path, --comment, --cache-option, --access)")
 			}
 			client, err := app.NewClient()
 			if err != nil {
@@ -216,11 +297,11 @@ func newSharesCmd(app *App) *cli.Command {
 	deleteCmd := &cli.Command{
 		Name:    "delete",
 		Aliases: []string{"rm"},
-		Use:     "delete <share-id> --yes",
-		Short:   "Delete a CIFS/SMB share",
+		Use:     "delete <share-object-id> --yes",
+		Short:   "Delete a CIFS/SMB share (DELETE /storage/filesystem-shares/cifs/{objectId})",
 		Flags:   delFlags,
 		Run: func(ctx context.Context, args []string) error {
-			id, err := requireArg(args, "share-id")
+			id, err := requireArg(args, "share-object-id")
 			if err != nil {
 				return err
 			}
@@ -240,6 +321,6 @@ func newSharesCmd(app *App) *cli.Command {
 		},
 	}
 
-	cmd.AddCommand(listCmd, getCmd, createCmd, updateCmd, deleteCmd)
+	cmd.AddCommand(listCmd, getCmd, authCmd, createCmd, updateCmd, deleteCmd)
 	return cmd
 }
