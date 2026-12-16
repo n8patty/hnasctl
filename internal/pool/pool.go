@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync"
 )
@@ -15,7 +16,7 @@ type Result[R any] struct {
 
 // Map executes fn over items using at most concurrency workers, preserving input
 // ordering in the returned slice. If concurrency <= 0, it defaults to min(len(items), max(4, NumCPU*2)).
-// Context cancellation stops scheduling new items immediately.
+// Context cancellation stops scheduling new items immediately without blocking.
 func Map[T any, R any](ctx context.Context, items []T, concurrency int, fn func(context.Context, T) (R, error)) []Result[R] {
 	n := len(items)
 	if n == 0 {
@@ -45,20 +46,22 @@ func Map[T any, R any](ctx context.Context, items []T, concurrency int, fn func(
 					results[idx] = Result[R]{Index: idx, Err: err}
 					continue
 				}
-				val, err := fn(ctx, items[idx])
+				val, err := safeCall(ctx, items[idx], fn)
 				results[idx] = Result[R]{Index: idx, Value: val, Err: err}
 			}
 		}()
 	}
 
+feedLoop:
 	for i := 0; i < n; i++ {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			for j := i; j < n; j++ {
 				results[j] = Result[R]{Index: j, Err: ctx.Err()}
 			}
-			break
+			break feedLoop
+		case jobs <- i:
 		}
-		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
@@ -66,8 +69,17 @@ func Map[T any, R any](ctx context.Context, items []T, concurrency int, fn func(
 	return results
 }
 
+func safeCall[T any, R any](ctx context.Context, item T, fn func(context.Context, T) (R, error)) (val R, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("worker panic: %v", r)
+		}
+	}()
+	return fn(ctx, item)
+}
+
 // Do runs independent tasks concurrently up to the given concurrency limit,
-// returning the first non-nil error if failFast is true, or collecting all errors.
+// returning per-task errors in input order.
 func Do(ctx context.Context, concurrency int, tasks []func(context.Context) error) []error {
 	if len(tasks) == 0 {
 		return nil

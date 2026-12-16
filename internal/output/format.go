@@ -68,9 +68,13 @@ type TableSpec struct {
 }
 
 // Write renders TableSpec to w using a 64 KiB buffered writer for high throughput.
-func Write(w io.Writer, opts Options, spec TableSpec) error {
+func Write(w io.Writer, opts Options, spec TableSpec) (retErr error) {
 	bw := bufio.NewWriterSize(w, 64*1024)
-	defer bw.Flush()
+	defer func() {
+		if flushErr := bw.Flush(); flushErr != nil && retErr == nil {
+			retErr = flushErr
+		}
+	}()
 
 	switch opts.Format {
 	case FormatJSON:
@@ -124,16 +128,24 @@ func Write(w io.Writer, opts Options, spec TableSpec) error {
 }
 
 // WriteRawJSON writes a raw JSON payload formatted according to opts.Format (pretty or compact).
-func WriteRawJSON(w io.Writer, raw []byte, pretty bool) error {
+func WriteRawJSON(w io.Writer, raw []byte, pretty bool) (retErr error) {
 	bw := bufio.NewWriterSize(w, 64*1024)
-	defer bw.Flush()
+	defer func() {
+		if flushErr := bw.Flush(); flushErr != nil && retErr == nil {
+			retErr = flushErr
+		}
+	}()
 	return writeJSON(bw, raw, nil, pretty)
 }
 
 // WriteKeyValues writes a single-resource detail view (KEY   VALUE) or JSON/CSV/TSV.
-func WriteKeyValues(w io.Writer, opts Options, pairs [][2]string, rawJSON []byte, data any) error {
+func WriteKeyValues(w io.Writer, opts Options, pairs [][2]string, rawJSON []byte, data any) (retErr error) {
 	bw := bufio.NewWriterSize(w, 64*1024)
-	defer bw.Flush()
+	defer func() {
+		if flushErr := bw.Flush(); flushErr != nil && retErr == nil {
+			retErr = flushErr
+		}
+	}()
 
 	switch opts.Format {
 	case FormatJSON:
@@ -234,7 +246,10 @@ func writeNDJSON(w io.Writer, data any) error {
 		return err
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '[' {
 		var items []json.RawMessage
 		if err := json.Unmarshal(trimmed, &items); err == nil {
 			var buf bytes.Buffer

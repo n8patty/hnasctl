@@ -23,17 +23,18 @@ func newConfigCmd(app *App) *cli.Command {
 
 	// config set
 	var setEndpoint, setKey, setAuthHeader, setVersion, setCACert, setTimeout string
-	var setInsecure, setUse bool
+	var setInsecure, setInsecureSet, setUse bool
 	var setRetries int
+	var setRetriesSet bool
 	setFlags := flag.NewFlagSet("set", flag.ContinueOnError)
 	setFlags.StringVar(&setEndpoint, "endpoint", "", "HNAS REST endpoint (host, host:port, or https://host:8444)")
 	setFlags.StringVar(&setKey, "api-key", "", "HNAS API key")
 	setFlags.StringVar(&setAuthHeader, "auth-header", "", "HTTP header for API key (default X-Api-Key)")
 	setFlags.StringVar(&setVersion, "api-version", "", "API version prefix (e.g. v7, v8, v9)")
-	setFlags.BoolVar(&setInsecure, "insecure", false, "Skip TLS certificate verification")
+	setFlags.Var(&trackBoolFlag{target: &setInsecure, set: &setInsecureSet}, "insecure", "Skip TLS certificate verification (true/false)")
 	setFlags.StringVar(&setCACert, "ca-cert", "", "Path to custom PEM CA certificate")
 	setFlags.StringVar(&setTimeout, "timeout", "", "Request timeout duration (e.g. 30s)")
-	setFlags.IntVar(&setRetries, "retries", 0, "Max retries on transient errors")
+	setFlags.Var(&trackIntFlag{target: &setRetries, set: &setRetriesSet}, "retries", "Max retries on transient errors")
 	setFlags.BoolVar(&setUse, "use", false, "Set this profile as the active default profile")
 
 	setCmd := &cli.Command{
@@ -77,11 +78,15 @@ func newConfigCmd(app *App) *cli.Command {
 				}
 				p.Timeout = setTimeout
 			}
-			if setRetries > 0 {
+			if setRetriesSet {
 				p.MaxRetries = setRetries
+			} else if app.retriesSet {
+				p.MaxRetries = app.MaxRetries
 			}
-			if setInsecure || app.Insecure {
-				p.Insecure = true
+			if setInsecureSet {
+				p.Insecure = setInsecure
+			} else if app.insecureSet {
+				p.Insecure = app.Insecure
 			}
 			if p.Endpoint == "" {
 				return fmt.Errorf("--endpoint is required when creating a profile")

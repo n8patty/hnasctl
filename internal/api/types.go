@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -159,7 +160,11 @@ func ParseByteSize(input string) (int64, error) {
 		return 0, fmt.Errorf("unknown size unit %q in %q (use B, K/KiB, M/MiB, G/GiB, T/TiB, P/PiB)", unit, input)
 	}
 
-	return int64(math.Round(val * mult)), nil
+	product := math.Round(val * mult)
+	if math.IsNaN(product) || math.IsInf(product, 0) || product > float64(math.MaxInt64) {
+		return 0, fmt.Errorf("byte size %q overflows int64", input)
+	}
+	return int64(product), nil
 }
 
 // DecodeList decodes an HNAS REST list response which may be either a bare JSON array
@@ -200,7 +205,13 @@ func DecodeList[T any](raw []byte, keys ...string) ([]T, error) {
 		}
 	}
 
-	for k, v := range obj {
+	sortedKeys := make([]string, 0, len(obj))
+	for k := range obj {
+		sortedKeys = append(sortedKeys, k)
+	}
+	sort.Strings(sortedKeys)
+	for _, k := range sortedKeys {
+		v := obj[k]
 		vt := bytes.TrimSpace(v)
 		if len(vt) > 0 && vt[0] == '[' {
 			var items []T

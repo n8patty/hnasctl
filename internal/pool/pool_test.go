@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,6 +59,39 @@ func TestMapContextCancel(t *testing.T) {
 		if !errors.Is(r.Err, context.Canceled) {
 			t.Fatalf("index %d: expected context.Canceled, got %v", i, r.Err)
 		}
+	}
+}
+
+func TestMapCancelWhileSaturatedDoesNotBlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	items := make([]int, 100)
+	started := make(chan struct{})
+	var once sync.Once
+
+	done := make(chan []Result[int], 1)
+	go func() {
+		done <- Map(ctx, items, 2, func(c context.Context, v int) (int, error) {
+			once.Do(func() { close(started) })
+			<-c.Done()
+			return 0, c.Err()
+		})
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case res := <-done:
+		if len(res) != len(items) {
+			t.Fatalf("expected %d results, got %d", len(items), len(res))
+		}
+		for i, r := range res {
+			if !errors.Is(r.Err, context.Canceled) {
+				t.Fatalf("index %d: expected context.Canceled, got %v", i, r.Err)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Map deadlocked or blocked too long on context cancellation")
 	}
 }
 

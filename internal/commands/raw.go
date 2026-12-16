@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -101,8 +102,13 @@ hnasctl raw GET /v8/storage/nodes --raw-path -o json-compact`,
 
 			if showHeaders {
 				fmt.Fprintf(app.Stderr, "HTTP %d (%s)\n", resp.StatusCode, resp.Duration.Round(time.Millisecond))
-				for k, vals := range resp.Headers {
-					for _, v := range vals {
+				keys := make([]string, 0, len(resp.Headers))
+				for k := range resp.Headers {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					for _, v := range resp.Headers[k] {
 						fmt.Fprintf(app.Stderr, "%s: %s\n", k, v)
 					}
 				}

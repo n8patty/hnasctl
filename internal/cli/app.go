@@ -234,7 +234,10 @@ func parseInterleavedFlags(flagSets []*flag.FlagSet, args []string) ([]string, b
 			continue
 		}
 
-		raw := strings.TrimLeft(tok, "-")
+		if strings.HasPrefix(tok, "---") {
+			return nil, false, fmt.Errorf("unknown flag: %s", tok)
+		}
+		raw := strings.TrimPrefix(strings.TrimPrefix(tok, "--"), "-")
 		if raw == "h" || raw == "help" {
 			return nil, true, nil
 		}

@@ -28,6 +28,9 @@ hnasctl status --watch 5s
 hnasctl status -o json`,
 		Flags: fs,
 		Run: func(ctx context.Context, args []string) error {
+			if watchInterval < 0 {
+				return fmt.Errorf("--watch interval must be positive, got %s", watchInterval)
+			}
 			opts, err := app.OutputOptions()
 			if err != nil {
 				return err

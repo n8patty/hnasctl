@@ -409,11 +409,14 @@ func (c *Client) ListCIFSShares(ctx context.Context, evsID, fsID, name string, c
 		return shares, err
 	})
 
-	var all []CIFSShare
+	all := make([]CIFSShare, 0)
 	var firstErr error
 	anyOK := false
 	for _, r := range results {
 		if r.Err != nil {
+			if IsUnauthorized(r.Err) {
+				return nil, nil, r.Err
+			}
 			if firstErr == nil {
 				firstErr = r.Err
 			}
@@ -421,6 +424,9 @@ func (c *Client) ListCIFSShares(ctx context.Context, evsID, fsID, name string, c
 		}
 		anyOK = true
 		all = append(all, r.Value...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	if !anyOK && firstErr != nil {
 		return nil, nil, firstErr
@@ -557,11 +563,14 @@ func (c *Client) ListNFSExports(ctx context.Context, evsID, fsID, name string, c
 		return exports, err
 	})
 
-	var all []NFSExport
+	all := make([]NFSExport, 0)
 	var firstErr error
 	anyOK := false
 	for _, r := range results {
 		if r.Err != nil {
+			if IsUnauthorized(r.Err) {
+				return nil, nil, r.Err
+			}
 			if firstErr == nil {
 				firstErr = r.Err
 			}
@@ -569,6 +578,9 @@ func (c *Client) ListNFSExports(ctx context.Context, evsID, fsID, name string, c
 		}
 		anyOK = true
 		all = append(all, r.Value...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	if !anyOK && firstErr != nil {
 		return nil, nil, firstErr
@@ -681,11 +693,14 @@ func (c *Client) ListSnapshots(ctx context.Context, fsID, appSearchID string, co
 		return snaps, err
 	})
 
-	var all []Snapshot
+	all := make([]Snapshot, 0)
 	var firstErr error
 	anyOK := false
 	for _, r := range results {
 		if r.Err != nil {
+			if IsUnauthorized(r.Err) {
+				return nil, nil, r.Err
+			}
 			if firstErr == nil {
 				firstErr = r.Err
 			}
@@ -693,6 +708,9 @@ func (c *Client) ListSnapshots(ctx context.Context, fsID, appSearchID string, co
 		}
 		anyOK = true
 		all = append(all, r.Value...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	if !anyOK && firstErr != nil {
 		return nil, nil, firstErr
@@ -781,11 +799,14 @@ func (c *Client) ListVirtualVolumes(ctx context.Context, evsID, fsID, name strin
 		return vvols, err
 	})
 
-	var all []VirtualVolume
+	all := make([]VirtualVolume, 0)
 	var firstErr error
 	anyOK := false
 	for _, r := range results {
 		if r.Err != nil {
+			if IsUnauthorized(r.Err) {
+				return nil, nil, r.Err
+			}
 			if firstErr == nil {
 				firstErr = r.Err
 			}
@@ -793,6 +814,9 @@ func (c *Client) ListVirtualVolumes(ctx context.Context, evsID, fsID, name strin
 		}
 		anyOK = true
 		all = append(all, r.Value...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	if !anyOK && firstErr != nil {
 		return nil, nil, firstErr

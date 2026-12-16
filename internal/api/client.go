@@ -17,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -82,40 +83,78 @@ type Client struct {
 	verbose        bool
 	timing         bool
 	debugWriter    io.Writer
+	debugMu        sync.Mutex
 }
 
-// NormalizeEndpoint ensures the endpoint has a scheme (default https://) and port (default :8444 when omitted).
-func NormalizeEndpoint(raw string) (string, error) {
+// parseEndpointAndVersion normalizes an endpoint (defaulting https:// and :8444)
+// and strips any trailing /v<N> or /v<N>/storage suffix so Ansible-style URLs
+// (e.g. https://10.0.0.1:8444/v9) never produce duplicate /v9/v9 paths.
+func parseEndpointAndVersion(raw string) (baseURL string, detectedVersion string, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", fmt.Errorf("endpoint is required (set --endpoint, HNAS_ENDPOINT, or configure a profile)")
+		return "", "", fmt.Errorf("endpoint is required (set --endpoint, HNAS_ENDPOINT, or configure a profile)")
 	}
 	if !strings.Contains(s, "://") {
 		s = "https://" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", fmt.Errorf("invalid endpoint %q: %w", raw, err)
+		return "", "", fmt.Errorf("invalid endpoint %q: %w", raw, err)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("invalid endpoint %q: missing host", raw)
+		return "", "", fmt.Errorf("invalid endpoint %q: missing host", raw)
 	}
 	if u.Port() == "" && u.Scheme == "https" {
 		host := u.Hostname()
 		if strings.Contains(host, ":") {
-			// IPv6 literal
 			u.Host = "[" + host + "]:" + DefaultPort
 		} else {
 			u.Host = host + ":" + DefaultPort
 		}
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	return u.String(), nil
+
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if cleanPath != "" {
+		parts := strings.Split(strings.TrimLeft(cleanPath, "/"), "/")
+		if len(parts) >= 1 && isVersionSegment(parts[len(parts)-1]) {
+			detectedVersion = strings.ToLower(parts[len(parts)-1])
+			parts = parts[:len(parts)-1]
+		} else if len(parts) >= 2 && strings.EqualFold(parts[len(parts)-1], "storage") && isVersionSegment(parts[len(parts)-2]) {
+			detectedVersion = strings.ToLower(parts[len(parts)-2])
+			parts = parts[:len(parts)-2]
+		}
+		if len(parts) == 0 {
+			cleanPath = ""
+		} else {
+			cleanPath = "/" + strings.Join(parts, "/")
+		}
+	}
+	u.Path = cleanPath
+	return u.String(), detectedVersion, nil
+}
+
+func isVersionSegment(seg string) bool {
+	if len(seg) < 2 || (seg[0] != 'v' && seg[0] != 'V') {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeEndpoint ensures the endpoint has a scheme (default https://) and port (default :8444 when omitted),
+// stripping any trailing /v<N> or /v<N>/storage suffix.
+func NormalizeEndpoint(raw string) (string, error) {
+	base, _, err := parseEndpointAndVersion(raw)
+	return base, err
 }
 
 // NewClient constructs a pooled, keep-alive HNAS REST API client.
 func NewClient(cfg ClientConfig) (*Client, error) {
-	baseURL, err := NormalizeEndpoint(cfg.Endpoint)
+	baseURL, detectedVer, err := parseEndpointAndVersion(cfg.Endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +171,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 
 	apiVersion := strings.Trim(strings.TrimSpace(cfg.APIVersion), "/")
 	if apiVersion == "" {
-		apiVersion = DefaultAPIVersion
+		if detectedVer != "" {
+			apiVersion = detectedVer
+		} else {
+			apiVersion = DefaultAPIVersion
+		}
 	}
 
 	timeout := cfg.Timeout
@@ -339,7 +382,7 @@ func (c *Client) doRequestBytes(ctx context.Context, method, path string, query 
 
 		delay := c.backoffDelay(attempt, retryAfter)
 		if c.verbose {
-			fmt.Fprintf(c.debugWriter, "[retry %d/%d] %s %s failed (%v); sleeping %s\n", attempt+1, attempts-1, method, targetURL, err, delay)
+			c.debugf("[retry %d/%d] %s %s failed (%v); sleeping %s\n", attempt+1, attempts-1, method, targetURL, err, delay)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -360,23 +403,52 @@ func (c *Client) doOnce(ctx context.Context, method, targetURL string, bodyBytes
 	}
 
 	var metrics TraceMetrics
+	var traceMu sync.Mutex
 	reqCtx := ctx
-	var dnsStart, connStart, tlsStart, reqStart time.Time
-	reqStart = time.Now()
+	var dnsStart, connStart, tlsStart time.Time
+	reqStart := time.Now()
 
 	if c.timing || c.verbose {
 		trace := &httptrace.ClientTrace{
-			DNSStart:     func(httptrace.DNSStartInfo) { dnsStart = time.Now() },
-			DNSDone:      func(httptrace.DNSDoneInfo) { metrics.DNS = time.Since(dnsStart) },
-			ConnectStart: func(string, string) { connStart = time.Now() },
-			ConnectDone:  func(string, string, error) { metrics.Connect = time.Since(connStart) },
-			TLSHandshakeStart: func() { tlsStart = time.Now() },
-			TLSHandshakeDone:  func(tls.ConnectionState, error) { metrics.TLS = time.Since(tlsStart) },
+			DNSStart: func(httptrace.DNSStartInfo) {
+				traceMu.Lock()
+				dnsStart = time.Now()
+				traceMu.Unlock()
+			},
+			DNSDone: func(httptrace.DNSDoneInfo) {
+				traceMu.Lock()
+				metrics.DNS = time.Since(dnsStart)
+				traceMu.Unlock()
+			},
+			ConnectStart: func(string, string) {
+				traceMu.Lock()
+				connStart = time.Now()
+				traceMu.Unlock()
+			},
+			ConnectDone: func(string, string, error) {
+				traceMu.Lock()
+				metrics.Connect = time.Since(connStart)
+				traceMu.Unlock()
+			},
+			TLSHandshakeStart: func() {
+				traceMu.Lock()
+				tlsStart = time.Now()
+				traceMu.Unlock()
+			},
+			TLSHandshakeDone: func(tls.ConnectionState, error) {
+				traceMu.Lock()
+				metrics.TLS = time.Since(tlsStart)
+				traceMu.Unlock()
+			},
 			GotConn: func(info httptrace.GotConnInfo) {
+				traceMu.Lock()
 				metrics.ReusedConn = info.Reused
+				traceMu.Unlock()
 			},
 			GotFirstResponseByte: func() {
+				traceMu.Lock()
 				metrics.TTFB = time.Since(reqStart)
+				traceMu.Unlock()
 			},
 		}
 		reqCtx = httptrace.WithClientTrace(ctx, trace)
@@ -395,7 +467,7 @@ func (c *Client) doOnce(ctx context.Context, method, targetURL string, bodyBytes
 	}
 
 	if c.verbose {
-		fmt.Fprintf(c.debugWriter, "--> %s %s (%s: %s, body=%dB)\n", method, targetURL, c.authHeader, MaskSecret(c.apiKey), len(bodyBytes))
+		c.debugf("--> %s %s (%s: %s, body=%dB)\n", method, targetURL, c.authHeader, MaskSecret(c.apiKey), len(bodyBytes))
 	}
 
 	httpResp, err := c.httpClient.Do(req)
@@ -411,18 +483,21 @@ func (c *Client) doOnce(ctx context.Context, method, targetURL string, bodyBytes
 		return nil, 0, fmt.Errorf("read response %s %s: %w", method, targetURL, err)
 	}
 
+	traceMu.Lock()
 	metrics.Total = time.Since(reqStart)
 	metrics.Proto = httpResp.Proto
+	snapMetrics := metrics
+	traceMu.Unlock()
 
 	if c.verbose || c.timing {
-		fmt.Fprintf(c.debugWriter, "<-- %d %s [%s] total=%s ttfb=%s dns=%s conn=%s tls=%s reused=%v size=%dB\n",
-			httpResp.StatusCode, targetURL, metrics.Proto,
-			metrics.Total.Round(time.Microsecond),
-			metrics.TTFB.Round(time.Microsecond),
-			metrics.DNS.Round(time.Microsecond),
-			metrics.Connect.Round(time.Microsecond),
-			metrics.TLS.Round(time.Microsecond),
-			metrics.ReusedConn,
+		c.debugf("<-- %d %s [%s] total=%s ttfb=%s dns=%s conn=%s tls=%s reused=%v size=%dB\n",
+			httpResp.StatusCode, targetURL, snapMetrics.Proto,
+			snapMetrics.Total.Round(time.Microsecond),
+			snapMetrics.TTFB.Round(time.Microsecond),
+			snapMetrics.DNS.Round(time.Microsecond),
+			snapMetrics.Connect.Round(time.Microsecond),
+			snapMetrics.TLS.Round(time.Microsecond),
+			snapMetrics.ReusedConn,
 			len(respBytes),
 		)
 	}
@@ -437,9 +512,15 @@ func (c *Client) doOnce(ctx context.Context, method, targetURL string, bodyBytes
 		StatusCode: httpResp.StatusCode,
 		Headers:    httpResp.Header.Clone(),
 		Body:       respBytes,
-		Duration:   metrics.Total,
-		Trace:      metrics,
+		Duration:   snapMetrics.Total,
+		Trace:      snapMetrics,
 	}, 0, nil
+}
+
+func (c *Client) debugf(format string, args ...any) {
+	c.debugMu.Lock()
+	defer c.debugMu.Unlock()
+	fmt.Fprintf(c.debugWriter, format, args...)
 }
 
 // WaitIfAccepted checks if an HTTP response is 202 Accepted and polls the job endpoint until completion.
@@ -503,8 +584,15 @@ func (c *Client) backoffDelay(attempt int, retryAfter time.Duration) time.Durati
 		}
 		return retryAfter
 	}
-	base := c.retryBaseDelay << uint(attempt)
-	if base > 10*time.Second {
+	shift := attempt
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 10 {
+		shift = 10
+	}
+	base := c.retryBaseDelay << uint(shift)
+	if base <= 0 || base > 10*time.Second {
 		base = 10 * time.Second
 	}
 	// Add +/- 25% jitter.

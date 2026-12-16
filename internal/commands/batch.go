@@ -188,20 +188,21 @@ func parseBatchRequests(r io.Reader) ([]batchRequest, error) {
 			continue
 		}
 
-		// Plain format: METHOD PATH [JSON_BODY]
-		fields := strings.SplitN(line, " ", 3)
-		if len(fields) < 2 {
+		// Plain format: METHOD <whitespace> PATH [<whitespace> JSON_BODY]
+		method, rest, ok := splitFirstToken(line)
+		if !ok {
+			return nil, fmt.Errorf("line %d: expected 'METHOD /path [json]' or JSON object", lineNum)
+		}
+		path, body, ok := splitFirstToken(rest)
+		if !ok {
 			return nil, fmt.Errorf("line %d: expected 'METHOD /path [json]' or JSON object", lineNum)
 		}
 		br := batchRequest{
-			Method: strings.ToUpper(strings.TrimSpace(fields[0])),
-			Path:   strings.TrimSpace(fields[1]),
+			Method: strings.ToUpper(method),
+			Path:   path,
 		}
-		if len(fields) == 3 {
-			body := strings.TrimSpace(fields[2])
-			if body != "" {
-				br.Body = json.RawMessage(body)
-			}
+		if body != "" {
+			br.Body = json.RawMessage(body)
 		}
 		out = append(out, br)
 	}
@@ -209,4 +210,17 @@ func parseBatchRequests(r io.Reader) ([]batchRequest, error) {
 		return nil, fmt.Errorf("read batch input: %w", err)
 	}
 	return out, nil
+}
+
+// splitFirstToken splits s on the first run of ASCII spaces/tabs into (token, trimmedRest, ok).
+func splitFirstToken(s string) (string, string, bool) {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return "", "", false
+	}
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, "", true
+	}
+	return s[:i], strings.TrimSpace(s[i+1:]), true
 }
