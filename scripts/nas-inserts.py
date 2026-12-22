@@ -8,16 +8,19 @@ HNAS_PROFILE. By default the SQL is for the NAS-only tables:
     ./nas-inserts.py > nas.sql
     sandb -db nas.sdb -f nas.sql
 
-With --settings it is for the full schema in 01_load_hitachi_schema.sh, which
-also needs values HNAS does not know: the site, the backing block array, SMU
-and admin addresses, VLAN IDs, and the LDEV behind each system drive.
+HNAS does not know the site, the backing block array, the SMU and admin
+addresses, or the LDEV behind each system drive. Those columns are NULL unless
+a settings file gives them:
 
-    ./nas-inserts.py --init-settings > nas-settings.json   # then fill in the nulls
+    ./nas-inserts.py --init-settings > nas-settings.json   # then replace nulls
     ./nas-inserts.py --settings nas-settings.json > nas.sql
 
-Running --init-settings with --settings keeps the values already filled in.
-For the full schema, sites, block arrays and block volumes must already be in
-the database.
+Any null can be left as it is. The sites, block arrays and block volumes named
+in the file must already be in the database, or the load fails. Running
+--init-settings with --settings keeps the values already filled in.
+
+Add --full-schema to write for 01_load_hitachi_schema.sh instead. There, all
+of those values are required, and so is each EVS's VLAN ID.
 
 Rows that lack a required value are left out, along with the rows that depend
 on them. Each one is listed on stderr and at the end of the SQL, and the exit
@@ -199,6 +202,11 @@ def lookup(column, table, **where):
     return Sql(f"(SELECT {column} FROM {table} WHERE {conditions})")
 
 
+def link(column, table, **where):
+    """Like lookup, but the load fails if there is no such row, instead of storing NULL."""
+    return Sql(f"COALESCE({lookup(column, table, **where)}, -1)")
+
+
 def require(value, what):
     if value in (None, ""):
         raise LeftOut(f"no {what}")
@@ -355,17 +363,9 @@ class Converter:
             status = states.pop()
         elif "OFFLINE" in states:
             status = "DEGRADED"
-        links = {}
-        if self.full_schema:
-            links = {
-                "site_id": lookup("site_id", "site", site_code=require(
-                    settings.get("site_code"), "site_code in the settings file")),
-                "smu_ip": require(settings.get("smu_ip"), "smu_ip in the settings file"),
-                "admin_ip": require(settings.get("admin_ip"), "admin_ip in the settings file"),
-                "backing_array_id": self.array_id(settings.get("backing_array")),
-            }
+        site_code = self.from_settings(settings.get("site_code"), "site_code")
         self.insert("nas_cluster", {
-            **links,
+            "site_id": site_code and link("site_id", "site", site_code=site_code),
             "cluster_name": name,
             "model": require(settings.get("model") or first(node, "model", "hardwareModel")
                              or self.device.get("model"), "model"),
@@ -373,12 +373,20 @@ class Converter:
             "firmware_version": require(
                 settings.get("firmware_version") or first(node, "firmwareVersion", "osVersion")
                 or self.device.get("firmwareVersion"), "firmware_version"),
+            "smu_ip": self.from_settings(settings.get("smu_ip"), "smu_ip"),
+            "admin_ip": self.from_settings(settings.get("admin_ip"), "admin_ip"),
+            "backing_array_id": self.array_id(settings.get("backing_array")),
         }, {"status": status})
 
-    @staticmethod
-    def array_id(array_name):
-        return lookup("array_id", "block_array", array_name=require(
-            array_name, "backing_array in the settings file"))
+    def from_settings(self, value, what):
+        """Return a value HNAS does not know; only the full schema requires it."""
+        if self.full_schema:
+            return require(value, f"{what} in the settings file")
+        return value or None
+
+    def array_id(self, array_name):
+        array_name = self.from_settings(array_name, "backing_array")
+        return array_name and link("array_id", "block_array", array_name=array_name)
 
     def read_shares(self):
         """Return ({evs index: shares}, {evs index: exports})."""
@@ -464,7 +472,7 @@ class Converter:
                     "span_instance_id": positive(
                         extra.get("span_instance_id")
                         or first(pool, "storagePoolId", "spanId", "id"), "span_instance_id"),
-                    **({"backing_array_id": self.array_id(array)} if self.full_schema else {}),
+                    "backing_array_id": self.array_id(array),
                     "tier_class": require(tier, "tier_class") if self.full_schema else tier or None,
                     "sd_count": positive(
                         extra.get("sd_count") or pool.get("systemDriveCount")
@@ -501,20 +509,17 @@ class Converter:
                 pool_id, array = parent
                 if number(sd_number) is None:
                     raise LeftOut("no drive number")
-                volume = {}
-                if self.full_schema:
-                    array_id = self.array_id(array)
-                    ldev = require(ldevs.get(str(sd_number)), "LDEV in the settings file")
-                    volume = {
-                        "array_id": array_id,
-                        "volume_id": lookup("volume_id", "block_volume",
-                                            array_id=array_id, ldev_hex=ldev),
-                    }
+                array_id = self.array_id(array)
+                ldev = self.from_settings(ldevs.get(str(sd_number)), "LDEV")
+                if ldev and not array_id:
+                    raise LeftOut("its LDEV is in the settings file, but not its backing_array")
                 self.insert("nas_system_drive", {
                     "cluster_id": cluster_id,
                     "pool_id": pool_id,
                     "sd_number": number(sd_number),
-                    **volume,
+                    "array_id": array_id,
+                    "volume_id": ldev and link("volume_id", "block_volume",
+                                               array_id=array_id, ldev_hex=ldev),
                     "capacity_gb": positive(drive.get("capacity"), "capacity") / GIB,
                 }, {"access_status": self.mapped(
                     "nas_system_drive.access_status", status, DRIVE_STATUS)})
@@ -762,10 +767,12 @@ class Converter:
         new = {**old}
         for key in ("site_code", "backing_array", "smu_ip", "admin_ip"):
             new.setdefault(key, None)
-        new["evs"] = {**(old.get("evs") or {})}
-        for evs in self.evss:
-            name = self.evs_name(evs)
-            new["evs"][name] = {"vlan_id": None, "ad_domain": None, **self.setting("evs", name)}
+        if self.full_schema:
+            new["evs"] = {**(old.get("evs") or {})}
+            for evs in self.evss:
+                name = self.evs_name(evs)
+                new["evs"][name] = {"vlan_id": None, "ad_domain": None,
+                                    **self.setting("evs", name)}
         new["system_drives"] = {**(old.get("system_drives") or {})}
         for drive in self.drives:
             new["system_drives"].setdefault(str(self.drive_number(drive)), None)
@@ -806,10 +813,14 @@ def main():
         description="Generate INSERT statements for sandb's nas_* tables from HNAS.",
         epilog="See the top of this file for details.")
     parser.add_argument("--settings", metavar="FILE",
-                        help="write for the full schema, with the values in this JSON file")
+                        help="JSON file with values HNAS does not know")
     parser.add_argument("--init-settings", action="store_true",
                         help="print a settings file to fill in, instead of SQL")
+    parser.add_argument("--full-schema", action="store_true",
+                        help="write for 01_load_hitachi_schema.sh; needs --settings")
     args = parser.parse_args()
+    if args.full_schema and not args.settings and not args.init_settings:
+        parser.error("--full-schema needs --settings; create the file with --init-settings")
 
     settings = {}
     if args.settings:
@@ -834,7 +845,7 @@ def main():
             return str(err)
         return None
 
-    converters = [Converter(p, settings.get(p or "default") or {}, bool(args.settings))
+    converters = [Converter(p, settings.get(p or "default") or {}, args.full_schema)
                   for p in find_profiles()]
     with ThreadPoolExecutor(MAX_PARALLEL_CLUSTERS) as executor:
         errors = list(executor.map(read, converters))
