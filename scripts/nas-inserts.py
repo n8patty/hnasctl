@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Generate INSERT statements for the nas_* tables in sandb's Hitachi schema.
+"""Generate INSERT statements for the nas_* tables in sandb.
 
-The tables are defined in sandb/scripts/01_load_hitachi_schema.sh. Data comes
-from HNAS through hnasctl, for every saved profile or just HNAS_PROFILE.
+Data comes from HNAS through hnasctl, for every saved profile or just
+HNAS_PROFILE. By default the SQL is for the NAS-only tables:
 
-HNAS does not know some of the required values: the site, the backing block
-array, SMU and admin addresses, VLAN IDs, and the LDEV behind each system
-drive. Those come from a settings file:
+    sandb/scripts/load_nas_schema.sh nas.sdb
+    ./nas-inserts.py > nas.sql
+    sandb -db nas.sdb -f nas.sql
+
+With --settings it is for the full schema in 01_load_hitachi_schema.sh, which
+also needs values HNAS does not know: the site, the backing block array, SMU
+and admin addresses, VLAN IDs, and the LDEV behind each system drive.
 
     ./nas-inserts.py --init-settings > nas-settings.json   # then fill in the nulls
     ./nas-inserts.py --settings nas-settings.json > nas.sql
-    sandb -db hitachi_storage.sdb -f nas.sql
 
 Running --init-settings with --settings keeps the values already filled in.
-Sites, block arrays and block volumes must already be in the database.
+For the full schema, sites, block arrays and block volumes must already be in
+the database.
 
 Rows that lack a required value are left out, along with the rows that depend
 on them. Each one is listed on stderr and at the end of the SQL, and the exit
@@ -213,8 +217,9 @@ def positive(value, what):
 class Converter:
     """Turns one cluster's data into INSERT statements."""
 
-    def __init__(self, profile, settings):
+    def __init__(self, profile, settings, full_schema):
         self.profile = profile
+        self.full_schema = full_schema
         self.settings = settings
         self.inserts = {table: [] for table in TABLES}
         self.left_out = []
@@ -313,7 +318,13 @@ class Converter:
                 or self.profile or "default")
 
     def convert(self, evs_names, fs_names):
-        """evs_names and fs_names hold names used so far; they are unique across clusters."""
+        """evs_names and fs_names hold names used so far.
+
+        They must be unique across clusters in the full schema, and within each
+        cluster in the NAS-only one.
+        """
+        if not self.full_schema:
+            evs_names, fs_names = set(), set()
         settings = self.settings
         name = self.cluster_name()
         try:
@@ -344,9 +355,17 @@ class Converter:
             status = states.pop()
         elif "OFFLINE" in states:
             status = "DEGRADED"
+        links = {}
+        if self.full_schema:
+            links = {
+                "site_id": lookup("site_id", "site", site_code=require(
+                    settings.get("site_code"), "site_code in the settings file")),
+                "smu_ip": require(settings.get("smu_ip"), "smu_ip in the settings file"),
+                "admin_ip": require(settings.get("admin_ip"), "admin_ip in the settings file"),
+                "backing_array_id": self.array_id(settings.get("backing_array")),
+            }
         self.insert("nas_cluster", {
-            "site_id": lookup("site_id", "site", site_code=require(
-                settings.get("site_code"), "site_code in the settings file")),
+            **links,
             "cluster_name": name,
             "model": require(settings.get("model") or first(node, "model", "hardwareModel")
                              or self.device.get("model"), "model"),
@@ -354,9 +373,6 @@ class Converter:
             "firmware_version": require(
                 settings.get("firmware_version") or first(node, "firmwareVersion", "osVersion")
                 or self.device.get("firmwareVersion"), "firmware_version"),
-            "smu_ip": require(settings.get("smu_ip"), "smu_ip in the settings file"),
-            "admin_ip": require(settings.get("admin_ip"), "admin_ip in the settings file"),
-            "backing_array_id": self.array_id(settings.get("backing_array")),
         }, {"status": status})
 
     @staticmethod
@@ -386,16 +402,18 @@ class Converter:
             try:
                 if name in used_names:
                     raise LeftOut("another EVS already has this name")
-                vlan_id = positive(extra.get("vlan_id"), "vlan_id in the settings file")
-                if vlan_id > 4094:
-                    raise LeftOut(f"vlan_id {vlan_id} is not between 1 and 4094")
+                network = {}
+                if self.full_schema:
+                    vlan_id = positive(extra.get("vlan_id"), "vlan_id in the settings file")
+                    if vlan_id > 4094:
+                        raise LeftOut(f"vlan_id {vlan_id} is not between 1 and 4094")
+                    network = {"vlan_id": vlan_id, "ad_domain": extra.get("ad_domain") or None}
                 self.insert("nas_evs", {
                     "cluster_id": cluster_id,
                     "evs_number": positive(first(evs, "virtualServerId", "evsId"), "EVS number"),
                     "evs_name": name,
                     "service_ip": require(extra.get("service_ip") or addresses, "service_ip"),
-                    "vlan_id": vlan_id,
-                    "ad_domain": extra.get("ad_domain") or None,
+                    **network,
                     "protocols": extra.get("protocols") or ",".join(serves) or "NONE",
                 }, {"status": self.mapped("nas_evs.status", first(
                     evs, "status", "onlineStatus", "adminStatus"), EVS_STATUS)})
@@ -403,7 +421,7 @@ class Converter:
                 self.leave_out(f"EVS {name}", err)
                 continue
             used_names.add(name)
-            sql = lookup("evs_id", "nas_evs", evs_name=name)
+            sql = lookup("evs_id", "nas_evs", cluster_id=cluster_id, evs_name=name)
             for key in ("objectId", "id", "evsId", "virtualServerId"):
                 if evs.get(key) not in (None, ""):
                     ids[str(evs[key])] = sql
@@ -446,8 +464,8 @@ class Converter:
                     "span_instance_id": positive(
                         extra.get("span_instance_id")
                         or first(pool, "storagePoolId", "spanId", "id"), "span_instance_id"),
-                    "backing_array_id": self.array_id(array),
-                    "tier_class": require(tier, "tier_class"),
+                    **({"backing_array_id": self.array_id(array)} if self.full_schema else {}),
+                    "tier_class": require(tier, "tier_class") if self.full_schema else tier or None,
                     "sd_count": positive(
                         extra.get("sd_count") or pool.get("systemDriveCount")
                         or len(members(pool, self.drives)), "sd_count"),
@@ -483,15 +501,20 @@ class Converter:
                 pool_id, array = parent
                 if number(sd_number) is None:
                     raise LeftOut("no drive number")
-                array_id = self.array_id(array)
+                volume = {}
+                if self.full_schema:
+                    array_id = self.array_id(array)
+                    ldev = require(ldevs.get(str(sd_number)), "LDEV in the settings file")
+                    volume = {
+                        "array_id": array_id,
+                        "volume_id": lookup("volume_id", "block_volume",
+                                            array_id=array_id, ldev_hex=ldev),
+                    }
                 self.insert("nas_system_drive", {
                     "cluster_id": cluster_id,
                     "pool_id": pool_id,
                     "sd_number": number(sd_number),
-                    "array_id": array_id,
-                    "volume_id": lookup("volume_id", "block_volume", array_id=array_id,
-                                        ldev_hex=require(ldevs.get(str(sd_number)),
-                                                         "LDEV in the settings file")),
+                    **volume,
                     "capacity_gb": positive(drive.get("capacity"), "capacity") / GIB,
                 }, {"access_status": self.mapped(
                     "nas_system_drive.access_status", status, DRIVE_STATUS)})
@@ -541,7 +564,8 @@ class Converter:
                 self.leave_out(f"filesystem {name or first(fs, 'objectId', 'filesystemId')}", err)
                 continue
             used_names.add(name)
-            ids[id(fs)] = (fs, lookup("fs_id", "nas_filesystem", fs_name=name), evs_id)
+            ids[id(fs)] = (fs, lookup(
+                "fs_id", "nas_filesystem", cluster_id=cluster_id, fs_name=name), evs_id)
         return ids
 
     def convert_vvols(self, cluster_id, fs_ids):
@@ -781,12 +805,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="Generate INSERT statements for sandb's nas_* tables from HNAS.",
         epilog="See the top of this file for details.")
-    parser.add_argument("--settings", metavar="FILE", help="values HNAS does not know, as JSON")
+    parser.add_argument("--settings", metavar="FILE",
+                        help="write for the full schema, with the values in this JSON file")
     parser.add_argument("--init-settings", action="store_true",
                         help="print a settings file to fill in, instead of SQL")
     args = parser.parse_args()
-    if not args.settings and not args.init_settings:
-        parser.error("--settings is required; create the file with --init-settings")
 
     settings = {}
     if args.settings:
@@ -811,7 +834,8 @@ def main():
             return str(err)
         return None
 
-    converters = [Converter(p, settings.get(p or "default") or {}) for p in find_profiles()]
+    converters = [Converter(p, settings.get(p or "default") or {}, bool(args.settings))
+                  for p in find_profiles()]
     with ThreadPoolExecutor(MAX_PARALLEL_CLUSTERS) as executor:
         errors = list(executor.map(read, converters))
     for converter, error in zip(converters, errors):
