@@ -544,6 +544,9 @@ class Converter:
             if status == "MOUNTED" and (fs.get("isReadOnly") or fs.get("readOnly")):
                 status = "READ_ONLY"
             dedup = first(fs, "isDedupeEnabled", "dedupEnabled")
+            target = fs.get("isObjectReplicationTarget")
+            if self.full_schema or not isinstance(target, bool):
+                target = None  # the full schema has no column for it
             try:
                 require(name, "label")
                 if name in used_names:
@@ -568,6 +571,7 @@ class Converter:
                 }, {
                     "block_size_kb": block_size if block_size in (4, 32) else None,
                     "dedup_enabled": dedup if isinstance(dedup, bool) else None,
+                    "object_replication_target": target,
                     "status": status,
                 })
             except LeftOut as err:
@@ -737,6 +741,8 @@ class Converter:
                 "share_permissions": ";".join(
                     f"{p.get('name')}:{p.get('permission')}" for p in permissions[i]),
             }, {
+                # The full schema has no column for it.
+                "access_config": None if self.full_schema else access_config(settings),
                 "abe_enabled": abe if isinstance(abe, bool) else None,
                 "offline_caching": self.mapped(
                     "nas_cifs_share.offline_caching",
@@ -751,13 +757,13 @@ class Converter:
         for share, columns, name, path in self.share_rows(
                 "NFS export", nfs, fs_index, evs_ids, fs_ids, vvols, ("name", "exportName")):
             settings = share.get("settings") or share
-            access = first(settings, "accessConfig", "accessConfiguration") or ""
+            access = access_config(settings)
             read_cache = settings.get("localReadCacheOption")
             self.insert("nas_nfs_export", {
                 "cluster_id": cluster_id, **columns,
                 "export_name": name,
                 "export_path": path,
-                "access_config": ";".join(access.splitlines()),
+                "access_config": access,
             }, {
                 "root_squash": False if "no_root_squash" in access else None,
                 "show_snapshots": shows_snapshots(settings),
@@ -793,6 +799,12 @@ def vvol_for(path, vvols):
     path = normal_path(path)
     matches = [v for v in vvols if v[0] != "/" and (path + "/").startswith(v[0] + "/")]
     return max(matches, key=lambda v: len(v[0]))[2] if matches else None
+
+
+def access_config(settings):
+    """Return the hosts allowed to connect, on one line; empty if none are set."""
+    access = first(settings, "accessConfig", "accessConfiguration") or ""
+    return ";".join(access.splitlines())
 
 
 def shows_snapshots(settings):
