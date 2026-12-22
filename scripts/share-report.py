@@ -19,6 +19,7 @@ HEADERS = [
     "POOL % USED",
     "FILESYSTEM",
     "FS MOUNT STATUS",
+    "FS OBJECT REPLICATION TARGET",
     "FS CAPACITY",
     "FS USED",
     "FS % USED",
@@ -28,11 +29,11 @@ HEADERS = [
 ]
 
 
-def list_items(resource):
+def run_list(resource, output_format):
     """Run "hnasctl <resource> list"; its warnings and errors go straight to stderr."""
     try:
         res = subprocess.run(
-            ["hnasctl", resource, "list", "-o", "ndjson"],
+            ["hnasctl", resource, "list", "-o", output_format],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
         )
@@ -40,7 +41,20 @@ def list_items(resource):
         sys.exit(f"share-report: cannot run hnasctl: {err}")
     if res.returncode != 0:
         sys.exit(res.returncode if res.returncode > 0 else 1)
-    return [json.loads(line) for line in res.stdout.split(b"\n") if line.strip()]
+    return res.stdout
+
+
+def list_items(resource):
+    lines = run_list(resource, "ndjson").split(b"\n")
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def list_raw_filesystems():
+    """List filesystems as HNAS returned them, with fields that ndjson leaves out."""
+    body = json.loads(run_list("fs", "json-compact"))
+    if isinstance(body, dict):
+        body = next((v for v in body.values() if isinstance(v, list)), [])
+    return body or []
 
 
 def first(item, *keys):
@@ -101,6 +115,12 @@ def mount_status(fs):
     return first(fs, "status") or ""
 
 
+def replication_target(raw_fs):
+    """Return yes or no, or empty if HNAS did not report it."""
+    value = raw_fs.get("isObjectReplicationTarget")
+    return "" if value is None else "yes" if value is True else "no"
+
+
 def exposed_to(share):
     """Return the hosts allowed to connect, on one line."""
     access = first(share.get("settings") or {}, "accessConfig") or first(
@@ -109,11 +129,12 @@ def exposed_to(share):
     return ", ".join((access or "").split("\n")).strip() or "(no host list set)"
 
 
-def build_rows(evss, pools, filesystems, shares):
+def build_rows(evss, pools, filesystems, raw_filesystems, shares):
     """shares is a list of (type, share) pairs."""
     evs_index = index_by(evss, "virtualServerId", "evsId", "objectId", "id")
     pool_index = index_by(pools, "storagePoolId", "spanId", "objectId", "id")
     fs_index = index_by(filesystems, "objectId", "filesystemId", "id")
+    raw_fs_index = index_by(raw_filesystems, "objectId", "filesystemId", "id")
 
     def evs_name(item):
         evs_id = first(item, "virtualServerId", "evsId")
@@ -144,7 +165,8 @@ def build_rows(evss, pools, filesystems, shares):
 
     def filesystem_rows(pool_columns, fs):
         fs_columns = [first(fs, "label", "name", "objectId", "filesystemId", "id") or "unknown"]
-        fs_columns += [mount_status(fs), *capacity_and_usage(fs)]
+        raw_fs = raw_fs_index.get(str(first(fs, "objectId", "filesystemId", "id")), {})
+        fs_columns += [mount_status(fs), replication_target(raw_fs), *capacity_and_usage(fs)]
         entries = [share_columns(*s) for s in fs_shares.get(id(fs), [])] or [["", "", ""]]
         return [[evs_name(fs), *pool_columns, *fs_columns, *entry] for entry in entries]
 
@@ -156,7 +178,7 @@ def build_rows(evss, pools, filesystems, shares):
         for fs in members:
             rows += filesystem_rows(pool_columns, fs)
         if not members:
-            rows.append(["", *pool_columns] + [""] * 8)
+            rows.append(["", *pool_columns] + [""] * 9)
 
     # Keep anything whose pool or filesystem was not listed, instead of hiding it.
     for fs in stray_filesystems:
@@ -164,7 +186,7 @@ def build_rows(evss, pools, filesystems, shares):
         rows += filesystem_rows([pool_name, "", "", ""], fs)
     for kind, share in stray_shares:
         fs_name = first(share, "filesystemLabel", "filesystemId") or "unknown"
-        rows.append([evs_name(share), "unknown", "", "", "", fs_name, "", "", "", "",
+        rows.append([evs_name(share), "unknown", "", "", "", fs_name, "", "", "", "", "",
                      *share_columns(kind, share)])
     return rows
 
@@ -173,13 +195,14 @@ def main():
     evss = list_items("evs")
     pools = list_items("pools")
     filesystems = list_items("fs")
+    raw_filesystems = list_raw_filesystems()
     shares = [("SMB", s) for s in list_items("shares")]
     shares += [("NFS", e) for e in list_items("exports")]
 
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(HEADERS)
-    writer.writerows(build_rows(evss, pools, filesystems, shares))
+    writer.writerows(build_rows(evss, pools, filesystems, raw_filesystems, shares))
 
 
 if __name__ == "__main__":
