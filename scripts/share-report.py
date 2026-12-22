@@ -3,15 +3,22 @@
 
 There is one row per share or export. Filesystems without any, and storage
 pools without filesystems, still get a row, with the missing columns empty.
+
+Covers every profile saved with "hnasctl config set". Set HNAS_PROFILE to
+report on just one. Without any profiles, HNAS_ENDPOINT and HNAS_API_KEY are
+used. If a cluster fails, the others are still reported and the exit code is 1.
 Uses only the standard library.
 """
 
 import csv
 import json
+import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HEADERS = [
+    "CLUSTER",
     "EVS NAME",
     "STORAGE POOL",
     "POOL CAPACITY",
@@ -29,32 +36,94 @@ HEADERS = [
 ]
 
 
-def run_list(resource, output_format):
-    """Run "hnasctl <resource> list"; its warnings and errors go straight to stderr."""
-    try:
-        res = subprocess.run(
-            ["hnasctl", resource, "list", "-o", output_format],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-        )
-    except OSError as err:
-        sys.exit(f"share-report: cannot run hnasctl: {err}")
-    if res.returncode != 0:
-        sys.exit(res.returncode if res.returncode > 0 else 1)
-    return res.stdout
+# These override every profile, so they would send all requests to one cluster,
+# or one cluster's key to the others.
+PROFILE_OVERRIDES = ("HNAS_ENDPOINT", "HNAS_API_KEY")
+
+MAX_PARALLEL_CLUSTERS = 8
 
 
-def list_items(resource):
-    lines = run_list(resource, "ndjson").split(b"\n")
-    return [json.loads(line) for line in lines if line.strip()]
+class ClusterError(Exception):
+    pass
 
 
-def list_raw_filesystems():
-    """List filesystems as HNAS returned them, with fields that ndjson leaves out."""
-    body = json.loads(run_list("fs", "json-compact"))
-    if isinstance(body, dict):
-        body = next((v for v in body.values() if isinstance(v, list)), [])
-    return body or []
+def log(message, cluster=""):
+    prefix = f"[{cluster}] " if cluster else ""
+    sys.stderr.write(f"{prefix}{message}\n")
+
+
+class Cluster:
+    """Runs hnasctl against one profile, or the default settings if profile is empty."""
+
+    def __init__(self, profile):
+        self.profile = profile
+        self.args = ["hnasctl"]
+        self.env = dict(os.environ)
+        if profile:
+            self.args.append(f"--profile={profile}")
+            for name in PROFILE_OVERRIDES:
+                self.env.pop(name, None)
+
+    def run(self, *args):
+        try:
+            res = subprocess.run(
+                [*self.args, *args],
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as err:
+            sys.exit(f"share-report: cannot run hnasctl: {err}")
+        for line in res.stderr.decode("utf-8", "replace").splitlines():
+            log(line, self.profile)
+        if res.returncode != 0:
+            raise ClusterError(f"hnasctl {' '.join(args)} failed")
+        return res.stdout
+
+    def list_items(self, resource):
+        lines = self.run(resource, "list", "-o", "ndjson").split(b"\n")
+        return [json.loads(line) for line in lines if line.strip()]
+
+    def list_raw_filesystems(self):
+        """List filesystems as HNAS returned them, with fields that ndjson leaves out."""
+        body = json.loads(self.run("fs", "list", "-o", "json-compact"))
+        if isinstance(body, dict):
+            body = next((v for v in body.values() if isinstance(v, list)), [])
+        return body or []
+
+    def report(self):
+        """Return this cluster's rows, or None if it could not be read."""
+        try:
+            evss = self.list_items("evs")
+            pools = self.list_items("pools")
+            filesystems = self.list_items("fs")
+            raw_filesystems = self.list_raw_filesystems()
+            shares = [("SMB", s) for s in self.list_items("shares")]
+            shares += [("NFS", e) for e in self.list_items("exports")]
+        except (ClusterError, ValueError) as err:
+            log(f"cluster left out of the report: {err}", self.profile)
+            return None
+        rows = build_rows(evss, pools, filesystems, raw_filesystems, shares)
+        return [[self.profile, *row] for row in rows]
+
+
+def find_profiles():
+    """Return the profiles to report on; [""] means hnasctl's default settings."""
+    selected = os.environ.get("HNAS_PROFILE", "").strip()
+    if selected:
+        log(f"share-report: HNAS_PROFILE is set, so only {selected} is reported")
+        profiles = [selected]
+    else:
+        try:
+            output = Cluster("").run("config", "list", "-o", "quiet")
+        except ClusterError as err:
+            sys.exit(f"share-report: {err}")
+        profiles = [name for name in output.decode("utf-8").split("\n") if name]
+    ignored = [name for name in PROFILE_OVERRIDES if os.environ.get(name)]
+    if profiles and ignored:
+        log(f"share-report: ignoring {' and '.join(ignored)}; using saved profiles")
+    return profiles or [""]
 
 
 def first(item, *keys):
@@ -192,17 +261,22 @@ def build_rows(evss, pools, filesystems, raw_filesystems, shares):
 
 
 def main():
-    evss = list_items("evs")
-    pools = list_items("pools")
-    filesystems = list_items("fs")
-    raw_filesystems = list_raw_filesystems()
-    shares = [("SMB", s) for s in list_items("shares")]
-    shares += [("NFS", e) for e in list_items("exports")]
+    clusters = [Cluster(profile) for profile in find_profiles()]
+    with ThreadPoolExecutor(MAX_PARALLEL_CLUSTERS) as executor:
+        try:
+            reports = list(executor.map(Cluster.report, clusters))
+        except KeyboardInterrupt:
+            executor.shutdown(wait=False, cancel_futures=True)
+            sys.exit(130)
 
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(HEADERS)
-    writer.writerows(build_rows(evss, pools, filesystems, raw_filesystems, shares))
+    for rows in reports:
+        writer.writerows(rows or [])
+    sys.stdout.flush()
+    if None in reports:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
