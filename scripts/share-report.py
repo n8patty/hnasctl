@@ -1,12 +1,28 @@
 #!/usr/bin/env python3
-"""Print a CSV of every SMB share and NFS export with its filesystem and storage pool.
+"""Print a CSV of every storage pool with its EVSs, filesystems, SMB shares and NFS exports.
 
-Python equivalent of share-report.sh; uses only the standard library.
+There is one row per share or export. Filesystems without any, and storage
+pools without filesystems, still get a row, with the missing columns empty.
+Uses only the standard library.
 """
 
+import csv
 import json
 import subprocess
 import sys
+
+HEADERS = [
+    "EVS NAME",
+    "STORAGE POOL",
+    "POOL CAPACITY",
+    "POOL USAGE",
+    "FILESYSTEM",
+    "FS CAPACITY",
+    "FS USAGE",
+    "SHARE/EXPORT",
+    "TYPE",
+    "EXPOSED TO",
+]
 
 
 def list_items(resource):
@@ -24,57 +40,133 @@ def list_items(resource):
     return [json.loads(line) for line in res.stdout.split(b"\n") if line.strip()]
 
 
-def first(*values, default=None):
-    """Return the first value that is not None."""
-    return next((v for v in values if v is not None), default)
+def first(item, *keys):
+    """Return the first of the item's fields that is present and not empty."""
+    return next((item[k] for k in keys if item.get(k) not in (None, "")), None)
 
 
-def index_by(items, keys):
-    """Map every ID an item is known by to that item; the first item wins."""
+def index_by(items, *keys):
+    """Map IDs to items. Earlier keys take precedence over later ones."""
     index = {}
-    for item in items:
-        for key in keys:
-            if item.get(key) is not None:
+    for key in keys:
+        for item in items:
+            if item.get(key) not in (None, ""):
                 index.setdefault(str(item[key]), item)
     return index
 
 
-def csv_field(value):
-    # The csv module cannot leave missing values unquoted while quoting all strings.
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return '"' + value.replace('"', '""') + '"'
-    return str(value)
+def human_bytes(n):
+    """Format a byte count the way hnasctl does, e.g. 1.50 TiB."""
+    if n < 1024:
+        return f"{n} B"
+    value = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"):
+        if value < 1024 or unit == "EiB":
+            break
+        value /= 1024
+    return f"{value:.1f} {unit}" if value >= 100 else f"{value:.2f} {unit}"
+
+
+def capacity_and_usage(item):
+    """Return e.g. ("10.00 TiB", "2.50 TiB (25.0%)"); unknown values are empty."""
+    total = first(item, "totalCapacity", "capacity") or 0
+    used = item.get("usedCapacity")
+    # hnasctl can leave out a zero, so either of used and free may be missing.
+    free = item.get("freeCapacity") or item.get("availableCapacity")
+    if free is None:
+        free = item.get("freeCapacity")
+    if used is None and free is not None and total:
+        used = max(total - free, 0)
+
+    percent = item.get("usedPercent")
+    if not percent and used is not None and total:
+        percent = used * 100 / total
+
+    usage = [] if used is None else [human_bytes(used)]
+    if percent is not None:
+        usage.append(f"({percent:.1f}%)" if usage else f"{percent:.1f}%")
+    return human_bytes(total) if total else "", " ".join(usage)
+
+
+def exposed_to(share):
+    """Return the hosts allowed to connect, on one line."""
+    access = first(share.get("settings") or {}, "accessConfig") or first(
+        share, "accessConfig", "accessConfiguration"
+    )
+    return ", ".join((access or "").split("\n")).strip() or "(no host list set)"
+
+
+def build_rows(evss, pools, filesystems, shares):
+    """shares is a list of (type, share) pairs."""
+    evs_index = index_by(evss, "virtualServerId", "evsId", "objectId", "id")
+    pool_index = index_by(pools, "storagePoolId", "spanId", "objectId", "id")
+    fs_index = index_by(filesystems, "objectId", "filesystemId", "id")
+
+    def evs_name(item):
+        evs_id = first(item, "virtualServerId", "evsId")
+        evs = evs_index.get(str(evs_id), {})
+        return first(evs, "name", "label") or first(item, "evsName") or evs_id or ""
+
+    # Group by object identity, so an item known by several IDs is listed once.
+    pool_filesystems = {}
+    stray_filesystems = []
+    for fs in filesystems:
+        pool = pool_index.get(str(first(fs, "storagePoolId", "spanId")))
+        if pool is None:
+            stray_filesystems.append(fs)
+        else:
+            pool_filesystems.setdefault(id(pool), []).append(fs)
+
+    fs_shares = {}
+    stray_shares = []
+    for kind, share in shares:
+        fs = fs_index.get(str(share.get("filesystemId")))
+        if fs is None:
+            stray_shares.append((kind, share))
+        else:
+            fs_shares.setdefault(id(fs), []).append((kind, share))
+
+    def share_columns(kind, share):
+        return [first(share, "name", "shareName", "exportName") or "", kind, exposed_to(share)]
+
+    def filesystem_rows(pool_columns, fs):
+        fs_columns = [first(fs, "label", "name", "objectId", "filesystemId", "id") or "unknown"]
+        fs_columns += capacity_and_usage(fs)
+        entries = [share_columns(*s) for s in fs_shares.get(id(fs), [])] or [["", "", ""]]
+        return [[evs_name(fs), *pool_columns, *fs_columns, *entry] for entry in entries]
+
+    rows = []
+    for pool in pools:
+        name = first(pool, "label", "name", "storagePoolId", "spanId", "objectId", "id")
+        pool_columns = [name or "unknown", *capacity_and_usage(pool)]
+        members = pool_filesystems.get(id(pool), [])
+        for fs in members:
+            rows += filesystem_rows(pool_columns, fs)
+        if not members:
+            rows.append(["", *pool_columns] + [""] * 6)
+
+    # Keep anything whose pool or filesystem was not listed, instead of hiding it.
+    for fs in stray_filesystems:
+        pool_name = first(fs, "spanLabel", "storagePoolId", "spanId") or "unknown"
+        rows += filesystem_rows([pool_name, "", ""], fs)
+    for kind, share in stray_shares:
+        fs_name = first(share, "filesystemLabel", "filesystemId") or "unknown"
+        rows.append([evs_name(share), "unknown", "", "", fs_name, "", "",
+                     *share_columns(kind, share)])
+    return rows
 
 
 def main():
-    pools = index_by(list_items("pools"), ["storagePoolId", "spanId", "objectId", "id"])
-    filesystems = index_by(list_items("fs"), ["objectId", "filesystemId", "id"])
-    shares = list_items("shares")
-    exports = list_items("exports")
+    evss = list_items("evs")
+    pools = list_items("pools")
+    filesystems = list_items("fs")
+    shares = [("SMB", s) for s in list_items("shares")]
+    shares += [("NFS", e) for e in list_items("exports")]
 
-    def row(kind, s):
-        fs = filesystems.get(str(s.get("filesystemId")), {})
-        pool_id = first(fs.get("storagePoolId"), fs.get("spanId"))
-        pool = pools.get(str(pool_id), {})
-        return [
-            kind,
-            first(s.get("name"), s.get("shareName"), s.get("exportName")),
-            first(s.get("virtualServerId"), s.get("evsId")),
-            first(s.get("path"), s.get("filesystemPath"), s.get("exportPath")),
-            first(fs.get("label"), fs.get("name"), s.get("filesystemLabel"),
-                  s.get("filesystemId"), default="unknown"),
-            first(pool.get("label"), pool.get("name"), fs.get("spanLabel"),
-                  pool_id, default="unknown"),
-        ]
-
-    rows = [["TYPE", "NAME", "EVS", "PATH", "FILESYSTEM", "STORAGE POOL"]]
-    rows += [row("SMB", s) for s in shares]
-    rows += [row("NFS", e) for e in exports]
-    text = "".join(",".join(map(csv_field, r)) + "\n" for r in rows)
-    # Bytes keep UTF-8 and "\n" endings whatever the locale or platform.
-    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(HEADERS)
+    writer.writerows(build_rows(evss, pools, filesystems, shares))
 
 
 if __name__ == "__main__":
