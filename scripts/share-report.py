@@ -15,10 +15,13 @@ HEADERS = [
     "EVS NAME",
     "STORAGE POOL",
     "POOL CAPACITY",
-    "POOL USAGE",
+    "POOL USED",
+    "POOL % USED",
     "FILESYSTEM",
+    "FS MOUNT STATUS",
     "FS CAPACITY",
-    "FS USAGE",
+    "FS USED",
+    "FS % USED",
     "SHARE/EXPORT",
     "TYPE",
     "EXPOSED TO",
@@ -68,7 +71,7 @@ def human_bytes(n):
 
 
 def capacity_and_usage(item):
-    """Return e.g. ("10.00 TiB", "2.50 TiB (25.0%)"); unknown values are empty."""
+    """Return e.g. ["10.00 TiB", "2.50 TiB", "25.0%"]; unknown values are empty."""
     total = first(item, "totalCapacity", "capacity") or 0
     used = item.get("usedCapacity")
     # hnasctl can leave out a zero, so either of used and free may be missing.
@@ -82,10 +85,20 @@ def capacity_and_usage(item):
     if not percent and used is not None and total:
         percent = used * 100 / total
 
-    usage = [] if used is None else [human_bytes(used)]
-    if percent is not None:
-        usage.append(f"({percent:.1f}%)" if usage else f"{percent:.1f}%")
-    return human_bytes(total) if total else "", " ".join(usage)
+    return [
+        human_bytes(total) if total else "",
+        "" if used is None else human_bytes(used),
+        "" if percent is None else f"{percent:.1f}%",
+    ]
+
+
+def mount_status(fs):
+    """Return the filesystem's mount status, e.g. MOUNTED; empty if not reported."""
+    if first(fs, "mountStatus"):
+        return fs["mountStatus"]
+    if fs.get("mounted") is not None:
+        return "MOUNTED" if fs["mounted"] else "NOT_MOUNTED"
+    return first(fs, "status") or ""
 
 
 def exposed_to(share):
@@ -131,7 +144,7 @@ def build_rows(evss, pools, filesystems, shares):
 
     def filesystem_rows(pool_columns, fs):
         fs_columns = [first(fs, "label", "name", "objectId", "filesystemId", "id") or "unknown"]
-        fs_columns += capacity_and_usage(fs)
+        fs_columns += [mount_status(fs), *capacity_and_usage(fs)]
         entries = [share_columns(*s) for s in fs_shares.get(id(fs), [])] or [["", "", ""]]
         return [[evs_name(fs), *pool_columns, *fs_columns, *entry] for entry in entries]
 
@@ -143,15 +156,15 @@ def build_rows(evss, pools, filesystems, shares):
         for fs in members:
             rows += filesystem_rows(pool_columns, fs)
         if not members:
-            rows.append(["", *pool_columns] + [""] * 6)
+            rows.append(["", *pool_columns] + [""] * 8)
 
     # Keep anything whose pool or filesystem was not listed, instead of hiding it.
     for fs in stray_filesystems:
         pool_name = first(fs, "spanLabel", "storagePoolId", "spanId") or "unknown"
-        rows += filesystem_rows([pool_name, "", ""], fs)
+        rows += filesystem_rows([pool_name, "", "", ""], fs)
     for kind, share in stray_shares:
         fs_name = first(share, "filesystemLabel", "filesystemId") or "unknown"
-        rows.append([evs_name(share), "unknown", "", "", fs_name, "", "",
+        rows.append([evs_name(share), "unknown", "", "", "", fs_name, "", "", "", "",
                      *share_columns(kind, share)])
     return rows
 
