@@ -69,6 +69,43 @@ If no port is specified on `--endpoint`, `hnasctl` automatically normalizes it t
 3. Active profile in `~/.config/hnasctl/config.json`
 4. Defaults (`api_version=v9`, `auth_header=X-Api-Key`, `timeout=30s`, `retries=3`)
 
+### Working with Multiple Clusters
+
+Save one profile per HNAS cluster, then choose which one each command runs against:
+
+```bash
+# Save a profile for each cluster (add --insecure or --ca-cert for self-signed certificates)
+hnasctl config set prod --endpoint 172.27.5.11 --api-key "$PROD_KEY" --use
+hnasctl config set dr   --endpoint 172.28.5.11 --api-key "$DR_KEY"
+
+# See all profiles (the active one is marked with *) and check that one connects
+hnasctl config list
+hnasctl --profile dr config test
+
+# Commands use the active profile unless told otherwise
+hnasctl fs list                      # prod
+hnasctl --profile dr fs list         # dr, for this command only (short form: -p dr)
+hnasctl config use dr                # make dr the active profile
+
+# Choose a profile for a whole shell session or a script
+export HNAS_PROFILE=dr
+hnasctl status
+unset HNAS_PROFILE
+
+# Run the same command on every cluster
+for cluster in $(hnasctl config list -o quiet); do
+  echo "== $cluster"
+  hnasctl --profile "$cluster" pools list
+done
+
+# Save one share/export report per cluster (from a clone of this repo)
+for cluster in $(hnasctl config list -o quiet); do
+  HNAS_PROFILE="$cluster" ./scripts/share-report.py > "shares-$cluster.csv"
+done
+```
+
+`HNAS_ENDPOINT` and `HNAS_API_KEY` override every profile, including one chosen with `--profile`. Unset them when working with multiple clusters; otherwise commands can go to the wrong cluster or use the wrong key.
+
 ## Usage Examples
 
 ```bash
