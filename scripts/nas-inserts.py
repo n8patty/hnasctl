@@ -466,12 +466,17 @@ class Converter:
                 if allocated is None:
                     raise LeftOut("no used or free capacity")
                 used = min(sum(used_bytes(fs) or 0 for fs in filesystems), capacity)
+                span_id = require(extra.get("span_instance_id")
+                                  or first(pool, "storagePoolId", "spanId", "id"),
+                                  "span_instance_id")
+                # HNAS pool IDs are unsigned 64-bit, which the full schema's INTEGER
+                # column cannot always hold. The NAS-only schema stores them as text.
+                span_id = (positive(span_id, "span_instance_id") if self.full_schema
+                           else str(span_id))
                 self.insert("nas_storage_pool", {
                     "cluster_id": cluster_id,
                     "span_name": name,
-                    "span_instance_id": positive(
-                        extra.get("span_instance_id")
-                        or first(pool, "storagePoolId", "spanId", "id"), "span_instance_id"),
+                    "span_instance_id": span_id,
                     "backing_array_id": self.array_id(array),
                     "tier_class": require(tier, "tier_class") if self.full_schema else tier or None,
                     "sd_count": positive(
