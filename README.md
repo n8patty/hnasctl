@@ -102,6 +102,9 @@ done
 for cluster in $(hnasctl config list -o quiet); do
   HNAS_PROFILE="$cluster" ./scripts/share-report.py > "shares-$cluster.csv"
 done
+
+# Find a share or export by approximate name on every cluster
+./scripts/find-share.py genesys_dev
 ```
 
 `HNAS_ENDPOINT` and `HNAS_API_KEY` override every profile, including one chosen with `--profile`. Unset them when working with multiple clusters; otherwise commands can go to the wrong cluster or use the wrong key.
