@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 HEADERS = ["MATCH", "CLUSTER", "EVS", "STORAGE POOL", "FILESYSTEM", "FS USED", "FS CAPACITY",
-           "VVOL", "VVOL USED", "VVOL CAPACITY", "TYPE", "SHARE/EXPORT"]
+           "FS % USED", "FS REPL TARGET", "VVOL", "VVOL USED", "VVOL CAPACITY", "TYPE", "SHARE/EXPORT"]
 
 
 def load_nas_inserts():
@@ -169,14 +169,19 @@ def search_cluster(profile, query, min_score):
     rows = []
     for (score, name, kind, evs_name, share, fs), vvol in zip(matches, inside):
         fs, vvol = fs or {}, vvol or {}
+        used = nas.used_bytes(fs)
+        capacity = nas.number(first(fs, "totalCapacity", "capacity"))
+        target = fs.get("isObjectReplicationTarget")
         pool_id = first(fs, "storagePoolId", "spanId")
         pool = pool_index.get(str(pool_id), {})
         rows.append([
             score, profile or "default", evs_name,
             first(pool, "label", "name") or first(fs, "spanLabel") or pool_id or "",
             first(fs, "label", "name") or first(share, "filesystemLabel", "filesystemId") or "",
-            human_bytes(nas.used_bytes(fs)),
-            human_bytes(nas.number(first(fs, "totalCapacity", "capacity"))),
+            human_bytes(used),
+            human_bytes(capacity),
+            f"{used * 100 / capacity:.1f}%" if capacity and used is not None else "",
+            "" if target is None else "yes" if target is True else "no",
             first(vvol, "name", "virtualVolumeName") or "",
             human_bytes(nas.number(vvol.get("usageVolumeCapacity"))),
             human_bytes(nas.number(vvol.get("totalVolumeCapacity"))),
