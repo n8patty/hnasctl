@@ -146,6 +146,22 @@ hnasctl snapshots list --fs <fs-id>
 hnasctl snapshots create --fs <fs-id> --name pre-upgrade
 hnasctl snapshots bulk-create --name nightly-20261215 --all --concurrency 16
 
+# Object Replication (<policy> is a name or ID; filesystems can be given by label or ID)
+hnasctl replication policies list -o wide
+hnasctl replication policies create --name finance-dr --fs finance --dest-ip 10.20.0.5 --dest-fs finance_dr
+hnasctl replication policies update finance-dr --dest-ip 10.20.0.6     # other settings are kept
+hnasctl replication policies delete finance-dr --yes
+hnasctl replication start finance-dr --type DRY                        # test run; omit --type for a real one
+hnasctl replication stop finance-dr
+hnasctl replication last-report finance-dr --log
+hnasctl replication reports finance-dr                                 # every run
+hnasctl replication schedules list
+hnasctl replication schedules create-periodic finance-dr --interval 1 --unit DAY --start "2027-01-01 02:00"
+hnasctl replication schedules create-once finance-dr --at "2027-01-01 02:00"
+hnasctl replication schedules update <schedule-object-id> --disable
+hnasctl replication port                                               # port this cluster listens on
+hnasctl replication target enable finance_dr --yes                     # on the destination cluster
+
 # Virtual Volumes & Quotas
 hnasctl vvols list --fs <fs-id>
 hnasctl quotas list --vvol <vvol-object-id>

@@ -750,6 +750,172 @@ func (c *Client) DeleteSnapshot(ctx context.Context, objectID string, wait bool)
 	return resp, nil
 }
 
+// --- Object Replication Policies ---
+// HNAS REST API v7/v8/v9 endpoints:
+//   LIST:   GET    /v{N}/storage/object-replication-policies
+//   GET:    GET    /v{N}/storage/object-replication-policies/{objectId}
+//   CREATE: POST   /v{N}/storage/object-replication-policies
+//   UPDATE: PATCH  /v{N}/storage/object-replication-policies/{objectId}
+//   DELETE: DELETE /v{N}/storage/object-replication-policies/{objectId}
+
+const replicationPoliciesPath = "/storage/object-replication-policies"
+
+func (c *Client) ListObjectReplicationPolicies(ctx context.Context) ([]ObjectReplicationPolicy, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationPoliciesPath, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := DecodeList[ObjectReplicationPolicy](resp.Body, "objectReplicationPolicies")
+	return items, resp, err
+}
+
+func (c *Client) GetObjectReplicationPolicy(ctx context.Context, objectID string) (ObjectReplicationPolicy, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationPoliciesPath+"/"+url.PathEscape(objectID), nil, nil)
+	if err != nil {
+		return ObjectReplicationPolicy{}, nil, err
+	}
+	item, err := DecodeObject[ObjectReplicationPolicy](resp.Body, "objectReplicationPolicy")
+	return item, resp, err
+}
+
+func (c *Client) CreateObjectReplicationPolicy(ctx context.Context, payload map[string]any) (*Response, error) {
+	return c.Do(ctx, http.MethodPost, replicationPoliciesPath, nil, payload)
+}
+
+// UpdateObjectReplicationPolicy needs name, destinationIPAddress and
+// destinationFilesystemName in every payload, even when they do not change.
+func (c *Client) UpdateObjectReplicationPolicy(ctx context.Context, objectID string, payload map[string]any) (*Response, error) {
+	return c.Do(ctx, http.MethodPatch, replicationPoliciesPath+"/"+url.PathEscape(objectID), nil, payload)
+}
+
+func (c *Client) DeleteObjectReplicationPolicy(ctx context.Context, objectID string) (*Response, error) {
+	return c.Do(ctx, http.MethodDelete, replicationPoliciesPath+"/"+url.PathEscape(objectID), nil, nil)
+}
+
+// --- Object Replication Schedules ---
+// HNAS REST API v7/v8/v9 endpoints:
+//   LIST:   GET    /v{N}/storage/object-replication-schedules                    {"virtualServerId": 1}
+//   GET:    GET    /v{N}/storage/object-replication-schedules/{objectId}
+//   CREATE: POST   /v{N}/storage/object-replication-schedules/run-once-schedule
+//           POST   /v{N}/storage/object-replication-schedules/periodic-schedule
+//   UPDATE: PATCH  /v{N}/storage/object-replication-schedules/{objectId}
+//   DELETE: DELETE /v{N}/storage/object-replication-schedules/{objectId}
+
+const replicationSchedulesPath = "/storage/object-replication-schedules"
+
+// ListObjectReplicationSchedules lists one EVS's schedules. HNAS takes the EVS
+// in the body of the GET request, not in the query string.
+func (c *Client) ListObjectReplicationSchedules(ctx context.Context, evsNumber int) ([]ObjectReplicationSchedule, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationSchedulesPath, nil, map[string]any{"virtualServerId": evsNumber})
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := DecodeList[ObjectReplicationSchedule](resp.Body, "objectReplicationSchedules")
+	return items, resp, err
+}
+
+func (c *Client) GetObjectReplicationSchedule(ctx context.Context, objectID string) (ObjectReplicationSchedule, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationSchedulesPath+"/"+url.PathEscape(objectID), nil, nil)
+	if err != nil {
+		return ObjectReplicationSchedule{}, nil, err
+	}
+	item, err := DecodeObject[ObjectReplicationSchedule](resp.Body, "objectReplicationSchedule")
+	return item, resp, err
+}
+
+func (c *Client) CreateRunOnceReplicationSchedule(ctx context.Context, payload map[string]any) (*Response, error) {
+	return c.Do(ctx, http.MethodPost, replicationSchedulesPath+"/run-once-schedule", nil, payload)
+}
+
+func (c *Client) CreatePeriodicReplicationSchedule(ctx context.Context, payload map[string]any) (*Response, error) {
+	return c.Do(ctx, http.MethodPost, replicationSchedulesPath+"/periodic-schedule", nil, payload)
+}
+
+// UpdateObjectReplicationSchedule replaces every setting: HNAS requires them all.
+func (c *Client) UpdateObjectReplicationSchedule(ctx context.Context, objectID string, payload map[string]any) (*Response, error) {
+	return c.Do(ctx, http.MethodPatch, replicationSchedulesPath+"/"+url.PathEscape(objectID), nil, payload)
+}
+
+func (c *Client) DeleteObjectReplicationSchedule(ctx context.Context, objectID string) (*Response, error) {
+	return c.Do(ctx, http.MethodDelete, replicationSchedulesPath+"/"+url.PathEscape(objectID), nil, nil)
+}
+
+// --- Object Replications (runs, reports, listening port, targets) ---
+// HNAS REST API v7/v8/v9 endpoints. These take a policy's id, not its objectId:
+//   START:       POST /v{N}/storage/object-replications/start
+//   STOP:        POST /v{N}/storage/object-replications/stop
+//   LAST REPORT: GET  /v{N}/storage/object-replications/last-report  {"objectReplicationPolicyId": "..."}
+//   REPORTS:     GET  /v{N}/storage/object-replications/reports      {"objectReplicationPolicyId": "..."}
+//   PORT:        GET  /v{N}/storage/object-replications/port
+//   SET PORT:    PUT  /v{N}/storage/object-replications/port
+//   TARGET:      POST /v{N}/storage/filesystems/{id}
+
+const replicationsPath = "/storage/object-replications"
+
+func (c *Client) StartObjectReplication(ctx context.Context, policyID, runType string) (*Response, error) {
+	return c.Do(ctx, http.MethodPost, replicationsPath+"/start", nil,
+		map[string]any{"objectReplicationPolicyId": policyID, "type": runType})
+}
+
+func (c *Client) StopObjectReplication(ctx context.Context, policyID string) (*Response, error) {
+	return c.Do(ctx, http.MethodPost, replicationsPath+"/stop", nil,
+		map[string]any{"objectReplicationPolicyId": policyID})
+}
+
+func replicationReportBody(policyID string, withLog bool) map[string]any {
+	body := map[string]any{"objectReplicationPolicyId": policyID}
+	if withLog {
+		body["logIncluded"] = true
+	}
+	return body
+}
+
+func (c *Client) GetLastObjectReplicationReport(ctx context.Context, policyID string, withLog bool) (ObjectReplicationReport, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationsPath+"/last-report", nil, replicationReportBody(policyID, withLog))
+	if err != nil {
+		return ObjectReplicationReport{}, nil, err
+	}
+	item, err := DecodeObject[ObjectReplicationReport](resp.Body, "objectReplicationReport")
+	return item, resp, err
+}
+
+func (c *Client) ListObjectReplicationReports(ctx context.Context, policyID string, withLog bool) ([]ObjectReplicationReport, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationsPath+"/reports", nil, replicationReportBody(policyID, withLog))
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := DecodeList[ObjectReplicationReport](resp.Body, "objectReplicationReports")
+	return items, resp, err
+}
+
+func (c *Client) GetObjectReplicationPort(ctx context.Context) (int64, *Response, error) {
+	resp, err := c.Do(ctx, http.MethodGet, replicationsPath+"/port", nil, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	var body struct {
+		Port *FlexInt64 `json:"objectReplicationListeningPort"`
+	}
+	if err := json.Unmarshal(resp.Body, &body); err != nil {
+		return 0, resp, fmt.Errorf("decode listening port: %w", err)
+	}
+	if body.Port == nil {
+		return 0, resp, fmt.Errorf("HNAS response has no objectReplicationListeningPort")
+	}
+	return int64(*body.Port), resp, nil
+}
+
+func (c *Client) SetObjectReplicationPort(ctx context.Context, port int64) (*Response, error) {
+	return c.Do(ctx, http.MethodPut, replicationsPath+"/port", nil, map[string]any{"port": port})
+}
+
+// SetObjectReplicationTarget marks a filesystem as an object replication target, or
+// stops it being one. HNAS ignores transferAccessPoints when enable is true.
+func (c *Client) SetObjectReplicationTarget(ctx context.Context, filesystemID string, enable, transferAccessPoints bool) (*Response, error) {
+	return c.Do(ctx, http.MethodPost, "/storage/filesystems/"+url.PathEscape(filesystemID), nil,
+		map[string]any{"enable": enable, "enableTransferAccessPoint": transferAccessPoints})
+}
+
 // --- Virtual Volumes (V-VOLs) ---
 // HNAS REST API endpoints:
 //   v8/v9 LIST: GET    /v{N}/storage/filesystems/{filesystemId}/virtual-volumes[?name=...]

@@ -672,6 +672,61 @@ func (s Snapshot) CanonicalFS() string {
 }
 func (s Snapshot) CanonicalTime() string { return firstNonEmpty(s.CreationTime, s.CreatedAt) }
 
+// ObjectReplicationPolicy represents an object replication policy (/storage/object-replication-policies).
+type ObjectReplicationPolicy struct {
+	ObjectID                    FlexID    `json:"objectId,omitempty"`
+	ID                          FlexID    `json:"id,omitempty"`
+	Name                        string    `json:"name,omitempty"`
+	SourceVirtualServerID       FlexID    `json:"sourceVirtualServerId,omitempty"`
+	SourceFilesystemID          FlexID    `json:"sourceFilesystemId,omitempty"`
+	SourceSnapshotRuleName      string    `json:"sourceSnapshotRuleName,omitempty"`
+	DestinationIPAddress        string    `json:"destinationIPAddress,omitempty"`
+	DestinationPort             FlexInt64 `json:"destinationPort,omitempty"`
+	DestinationFilesystemName   string    `json:"destinationFilesystemName,omitempty"`
+	DestinationSnapshotRuleName string    `json:"destinationSnapshotRuleName,omitempty"`
+}
+
+func (p ObjectReplicationPolicy) CanonicalID() string {
+	return firstNonEmpty(p.ObjectID.String(), p.ID.String())
+}
+
+// ObjectReplicationSchedule represents an object replication schedule (/storage/object-replication-schedules).
+type ObjectReplicationSchedule struct {
+	ObjectID         FlexID    `json:"objectId,omitempty"`
+	ID               FlexID    `json:"id,omitempty"`
+	PolicyID         FlexID    `json:"policyId,omitempty"`
+	Type             string    `json:"type,omitempty"`
+	Enabled          bool      `json:"enabled"`
+	Interval         FlexInt64 `json:"interval"`
+	Unit             string    `json:"unit,omitempty"`
+	NextRunSchedule  FlexInt64 `json:"nextRunSchedule"`
+	FinalRunSchedule FlexInt64 `json:"finalRunSchedule"`
+}
+
+func (s ObjectReplicationSchedule) CanonicalID() string {
+	return firstNonEmpty(s.ObjectID.String(), s.ID.String())
+}
+
+// ObjectReplicationReport describes one run of an object replication policy (/storage/object-replications).
+type ObjectReplicationReport struct {
+	PolicyID                          FlexID    `json:"policyId,omitempty"`
+	PolicyName                        string    `json:"policyName,omitempty"`
+	PolicyTarget                      string    `json:"policyTarget,omitempty"`
+	PolicyTargetFilesystemLabel       string    `json:"policyTargetFilesystemLabel,omitempty"`
+	Status                            string    `json:"status,omitempty"`
+	StartTime                         FlexInt64 `json:"startTime"`
+	EndTime                           FlexInt64 `json:"endTime"`
+	BytesTransferred                  FlexInt64 `json:"bytesTransferred"`
+	BytesRemaining                    FlexInt64 `json:"bytesRemaining"`
+	ObjectsTransferred                FlexInt64 `json:"objectsTransferred"`
+	ObjectsRemaining                  FlexInt64 `json:"objectsRemaining"`
+	SourceSnapshotName                string    `json:"sourceSnapshotName,omitempty"`
+	SourceIncrementalBaseSnapshotName string    `json:"sourceIncrementalBaseSnapshotName,omitempty"`
+	DestinationSnapshotName           string    `json:"destinationSnapshotName,omitempty"`
+	ExtraStatusMessage                string    `json:"extraStatusMessage,omitempty"`
+	Log                               string    `json:"log,omitempty"`
+}
+
 // VirtualVolume represents an HNAS virtual volume (V-VOL).
 type VirtualVolume struct {
 	ObjectID          FlexID   `json:"objectId,omitempty"`
