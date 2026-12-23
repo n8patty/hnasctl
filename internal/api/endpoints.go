@@ -750,18 +750,46 @@ func (c *Client) DeleteSnapshot(ctx context.Context, objectID string, wait bool)
 	return resp, nil
 }
 
-// --- Object Replication Policies ---
-// HNAS REST API v7/v8/v9 endpoints:
-//   LIST:   GET    /v{N}/storage/object-replication-policies
-//   GET:    GET    /v{N}/storage/object-replication-policies/{objectId}
-//   CREATE: POST   /v{N}/storage/object-replication-policies
-//   UPDATE: PATCH  /v{N}/storage/object-replication-policies/{objectId}
-//   DELETE: DELETE /v{N}/storage/object-replication-policies/{objectId}
+// --- Object Replication ---
+// HNAS REST API v9 endpoints, all under /v9/storage. {policy} and {schedule} are
+// objectIds. v7 and v8 used other paths and field names, which are not supported.
+//   POLICIES:    GET, POST          /object-replication/policies
+//                GET, PATCH, DELETE /object-replication/policies/{policy}
+//   SCHEDULES:   GET, POST          /object-replication/policies/{policy}/schedules
+//                GET                /virtual-servers/{id}/object-replication/schedules
+//                GET, PATCH, DELETE /object-replication/schedules/{schedule}
+//   RUNS:        POST               /object-replication/policies/{policy}/start
+//                POST               /object-replication/policies/{policy}/stop
+//   REPORTS:     GET, DELETE        /object-replication/policies/{policy}/reports
+//                GET                /object-replication/policies/{policy}/reports/last
+//   PORT:        GET, PUT           /object-replication/port
+//   TARGETS:     POST               /filesystems/{id}
+//                GET                /filesystems/{id}/replication-snapshots
 
-const replicationPoliciesPath = "/storage/object-replication-policies"
+const (
+	replicationPoliciesPath  = "/storage/object-replication/policies"
+	replicationSchedulesPath = "/storage/object-replication/schedules"
+	replicationPortPath      = "/storage/object-replication/port"
+)
+
+func replicationPolicyPath(objectID string) string {
+	return replicationPoliciesPath + "/" + url.PathEscape(objectID)
+}
+
+func replicationSchedulePath(objectID string) string {
+	return replicationSchedulesPath + "/" + url.PathEscape(objectID)
+}
+
+// doReplication is Do for the paths that only exist from v9 on.
+func (c *Client) doReplication(ctx context.Context, method, path string, query url.Values, body any) (*Response, error) {
+	if v := c.APIVersion(); v == "v7" || v == "v8" {
+		return nil, fmt.Errorf("object replication needs HNAS REST API v9, but %s is selected (see --api-version)", v)
+	}
+	return c.Do(ctx, method, path, query, body)
+}
 
 func (c *Client) ListObjectReplicationPolicies(ctx context.Context) ([]ObjectReplicationPolicy, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationPoliciesPath, nil, nil)
+	resp, err := c.doReplication(ctx, http.MethodGet, replicationPoliciesPath, nil, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -770,7 +798,7 @@ func (c *Client) ListObjectReplicationPolicies(ctx context.Context) ([]ObjectRep
 }
 
 func (c *Client) GetObjectReplicationPolicy(ctx context.Context, objectID string) (ObjectReplicationPolicy, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationPoliciesPath+"/"+url.PathEscape(objectID), nil, nil)
+	resp, err := c.doReplication(ctx, http.MethodGet, replicationPolicyPath(objectID), nil, nil)
 	if err != nil {
 		return ObjectReplicationPolicy{}, nil, err
 	}
@@ -779,34 +807,28 @@ func (c *Client) GetObjectReplicationPolicy(ctx context.Context, objectID string
 }
 
 func (c *Client) CreateObjectReplicationPolicy(ctx context.Context, payload map[string]any) (*Response, error) {
-	return c.Do(ctx, http.MethodPost, replicationPoliciesPath, nil, payload)
+	return c.doReplication(ctx, http.MethodPost, replicationPoliciesPath, nil, payload)
 }
 
-// UpdateObjectReplicationPolicy needs name, destinationIPAddress and
-// destinationFilesystemName in every payload, even when they do not change.
 func (c *Client) UpdateObjectReplicationPolicy(ctx context.Context, objectID string, payload map[string]any) (*Response, error) {
-	return c.Do(ctx, http.MethodPatch, replicationPoliciesPath+"/"+url.PathEscape(objectID), nil, payload)
+	return c.doReplication(ctx, http.MethodPatch, replicationPolicyPath(objectID), nil, payload)
 }
 
-func (c *Client) DeleteObjectReplicationPolicy(ctx context.Context, objectID string) (*Response, error) {
-	return c.Do(ctx, http.MethodDelete, replicationPoliciesPath+"/"+url.PathEscape(objectID), nil, nil)
+// DeleteObjectReplicationPolicy deletes a policy. abortRunning also stops its
+// running replications, and keepLogs preserves its logs.
+func (c *Client) DeleteObjectReplicationPolicy(ctx context.Context, objectID string, abortRunning, keepLogs bool) (*Response, error) {
+	q := url.Values{}
+	if abortRunning {
+		q.Set("abortReplication", "true")
+	}
+	if keepLogs {
+		q.Set("preserveHistory", "true")
+	}
+	return c.doReplication(ctx, http.MethodDelete, replicationPolicyPath(objectID), q, nil)
 }
 
-// --- Object Replication Schedules ---
-// HNAS REST API v7/v8/v9 endpoints:
-//   LIST:   GET    /v{N}/storage/object-replication-schedules                    {"virtualServerId": 1}
-//   GET:    GET    /v{N}/storage/object-replication-schedules/{objectId}
-//   CREATE: POST   /v{N}/storage/object-replication-schedules/run-once-schedule
-//           POST   /v{N}/storage/object-replication-schedules/periodic-schedule
-//   UPDATE: PATCH  /v{N}/storage/object-replication-schedules/{objectId}
-//   DELETE: DELETE /v{N}/storage/object-replication-schedules/{objectId}
-
-const replicationSchedulesPath = "/storage/object-replication-schedules"
-
-// ListObjectReplicationSchedules lists one EVS's schedules. HNAS takes the EVS
-// in the body of the GET request, not in the query string.
-func (c *Client) ListObjectReplicationSchedules(ctx context.Context, evsNumber int) ([]ObjectReplicationSchedule, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationSchedulesPath, nil, map[string]any{"virtualServerId": evsNumber})
+func (c *Client) listReplicationSchedules(ctx context.Context, path string) ([]ObjectReplicationSchedule, *Response, error) {
+	resp, err := c.doReplication(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -814,8 +836,16 @@ func (c *Client) ListObjectReplicationSchedules(ctx context.Context, evsNumber i
 	return items, resp, err
 }
 
+func (c *Client) ListReplicationSchedulesOfPolicy(ctx context.Context, policyObjectID string) ([]ObjectReplicationSchedule, *Response, error) {
+	return c.listReplicationSchedules(ctx, replicationPolicyPath(policyObjectID)+"/schedules")
+}
+
+func (c *Client) ListReplicationSchedulesOfEVS(ctx context.Context, evsID string) ([]ObjectReplicationSchedule, *Response, error) {
+	return c.listReplicationSchedules(ctx, "/storage/virtual-servers/"+url.PathEscape(evsID)+"/object-replication/schedules")
+}
+
 func (c *Client) GetObjectReplicationSchedule(ctx context.Context, objectID string) (ObjectReplicationSchedule, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationSchedulesPath+"/"+url.PathEscape(objectID), nil, nil)
+	resp, err := c.doReplication(ctx, http.MethodGet, replicationSchedulePath(objectID), nil, nil)
 	if err != nil {
 		return ObjectReplicationSchedule{}, nil, err
 	}
@@ -823,55 +853,37 @@ func (c *Client) GetObjectReplicationSchedule(ctx context.Context, objectID stri
 	return item, resp, err
 }
 
-func (c *Client) CreateRunOnceReplicationSchedule(ctx context.Context, payload map[string]any) (*Response, error) {
-	return c.Do(ctx, http.MethodPost, replicationSchedulesPath+"/run-once-schedule", nil, payload)
+func (c *Client) CreateObjectReplicationSchedule(ctx context.Context, policyObjectID string, payload map[string]any) (*Response, error) {
+	return c.doReplication(ctx, http.MethodPost, replicationPolicyPath(policyObjectID)+"/schedules", nil, payload)
 }
 
-func (c *Client) CreatePeriodicReplicationSchedule(ctx context.Context, payload map[string]any) (*Response, error) {
-	return c.Do(ctx, http.MethodPost, replicationSchedulesPath+"/periodic-schedule", nil, payload)
-}
-
-// UpdateObjectReplicationSchedule replaces every setting: HNAS requires them all.
 func (c *Client) UpdateObjectReplicationSchedule(ctx context.Context, objectID string, payload map[string]any) (*Response, error) {
-	return c.Do(ctx, http.MethodPatch, replicationSchedulesPath+"/"+url.PathEscape(objectID), nil, payload)
+	return c.doReplication(ctx, http.MethodPatch, replicationSchedulePath(objectID), nil, payload)
 }
 
 func (c *Client) DeleteObjectReplicationSchedule(ctx context.Context, objectID string) (*Response, error) {
-	return c.Do(ctx, http.MethodDelete, replicationSchedulesPath+"/"+url.PathEscape(objectID), nil, nil)
+	return c.doReplication(ctx, http.MethodDelete, replicationSchedulePath(objectID), nil, nil)
 }
 
-// --- Object Replications (runs, reports, listening port, targets) ---
-// HNAS REST API v7/v8/v9 endpoints. These take a policy's id, not its objectId:
-//   START:       POST /v{N}/storage/object-replications/start
-//   STOP:        POST /v{N}/storage/object-replications/stop
-//   LAST REPORT: GET  /v{N}/storage/object-replications/last-report  {"objectReplicationPolicyId": "..."}
-//   REPORTS:     GET  /v{N}/storage/object-replications/reports      {"objectReplicationPolicyId": "..."}
-//   PORT:        GET  /v{N}/storage/object-replications/port
-//   SET PORT:    PUT  /v{N}/storage/object-replications/port
-//   TARGET:      POST /v{N}/storage/filesystems/{id}
-
-const replicationsPath = "/storage/object-replications"
-
-func (c *Client) StartObjectReplication(ctx context.Context, policyID, runType string) (*Response, error) {
-	return c.Do(ctx, http.MethodPost, replicationsPath+"/start", nil,
-		map[string]any{"objectReplicationPolicyId": policyID, "type": runType})
+func (c *Client) StartObjectReplication(ctx context.Context, policyObjectID, runType string) (*Response, error) {
+	return c.doReplication(ctx, http.MethodPost, replicationPolicyPath(policyObjectID)+"/start", nil,
+		map[string]any{"type": runType})
 }
 
-func (c *Client) StopObjectReplication(ctx context.Context, policyID string) (*Response, error) {
-	return c.Do(ctx, http.MethodPost, replicationsPath+"/stop", nil,
-		map[string]any{"objectReplicationPolicyId": policyID})
+func (c *Client) StopObjectReplication(ctx context.Context, policyObjectID string) (*Response, error) {
+	return c.doReplication(ctx, http.MethodPost, replicationPolicyPath(policyObjectID)+"/stop", nil, nil)
 }
 
-func replicationReportBody(policyID string, withLog bool) map[string]any {
-	body := map[string]any{"objectReplicationPolicyId": policyID}
+func replicationReportQuery(withLog bool) url.Values {
+	q := url.Values{}
 	if withLog {
-		body["logIncluded"] = true
+		q.Set("logIncluded", "true")
 	}
-	return body
+	return q
 }
 
-func (c *Client) GetLastObjectReplicationReport(ctx context.Context, policyID string, withLog bool) (ObjectReplicationReport, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationsPath+"/last-report", nil, replicationReportBody(policyID, withLog))
+func (c *Client) GetLastObjectReplicationReport(ctx context.Context, policyObjectID string, withLog bool) (ObjectReplicationReport, *Response, error) {
+	resp, err := c.doReplication(ctx, http.MethodGet, replicationPolicyPath(policyObjectID)+"/reports/last", replicationReportQuery(withLog), nil)
 	if err != nil {
 		return ObjectReplicationReport{}, nil, err
 	}
@@ -879,8 +891,8 @@ func (c *Client) GetLastObjectReplicationReport(ctx context.Context, policyID st
 	return item, resp, err
 }
 
-func (c *Client) ListObjectReplicationReports(ctx context.Context, policyID string, withLog bool) ([]ObjectReplicationReport, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationsPath+"/reports", nil, replicationReportBody(policyID, withLog))
+func (c *Client) ListObjectReplicationReports(ctx context.Context, policyObjectID string, withLog bool) ([]ObjectReplicationReport, *Response, error) {
+	resp, err := c.doReplication(ctx, http.MethodGet, replicationPolicyPath(policyObjectID)+"/reports", replicationReportQuery(withLog), nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -888,8 +900,12 @@ func (c *Client) ListObjectReplicationReports(ctx context.Context, policyID stri
 	return items, resp, err
 }
 
+func (c *Client) DeleteObjectReplicationReports(ctx context.Context, policyObjectID string) (*Response, error) {
+	return c.doReplication(ctx, http.MethodDelete, replicationPolicyPath(policyObjectID)+"/reports", nil, nil)
+}
+
 func (c *Client) GetObjectReplicationPort(ctx context.Context) (int64, *Response, error) {
-	resp, err := c.Do(ctx, http.MethodGet, replicationsPath+"/port", nil, nil)
+	resp, err := c.doReplication(ctx, http.MethodGet, replicationPortPath, nil, nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -906,7 +922,17 @@ func (c *Client) GetObjectReplicationPort(ctx context.Context) (int64, *Response
 }
 
 func (c *Client) SetObjectReplicationPort(ctx context.Context, port int64) (*Response, error) {
-	return c.Do(ctx, http.MethodPut, replicationsPath+"/port", nil, map[string]any{"port": port})
+	return c.doReplication(ctx, http.MethodPut, replicationPortPath, nil, map[string]any{"port": port})
+}
+
+// ListReplicationSnapshots lists the replicated snapshots on a target filesystem.
+func (c *Client) ListReplicationSnapshots(ctx context.Context, filesystemID string) ([]ReplicationSnapshot, *Response, error) {
+	resp, err := c.doReplication(ctx, http.MethodGet, "/storage/filesystems/"+url.PathEscape(filesystemID)+"/replication-snapshots", nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := DecodeList[ReplicationSnapshot](resp.Body, "replicationSnapshotDetails")
+	return items, resp, err
 }
 
 // SetObjectReplicationTarget marks a filesystem as an object replication target, or

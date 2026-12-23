@@ -16,7 +16,8 @@ import (
 	"github.com/n8patty/hnasctl/internal/pool"
 )
 
-// neverRun is the time HNAS reports for "no next run" and "no final run".
+// neverRun is the time older HNAS versions report for "no next run" and "no
+// final run". The v9 docs do not say what v9 reports, so 0 is treated the same way.
 const neverRun = math.MaxUint32
 
 const timeHelp = `"2027-01-31 02:00" in this computer's time zone, RFC 3339, or Unix seconds`
@@ -30,7 +31,7 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
 		Name:    "schedules",
 		Aliases: []string{"schedule"},
-		Short:   "Manage object replication schedules (/storage/object-replication-schedules)",
+		Short:   "Manage object replication schedules (/storage/object-replication/schedules)",
 	}
 
 	var listEVS, listPolicy string
@@ -53,33 +54,37 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			// HNAS lists schedules one EVS at a time; policies say which EVSs to ask.
 			policies, _, err := client.ListObjectReplicationPolicies(ctx)
 			if err != nil {
 				return fmt.Errorf("list object replication policies: %w", err)
 			}
 			names := make(map[string]string, len(policies))
 			for _, p := range policies {
-				names[p.ID.String()] = p.Name
+				names[p.PolicyID.String()] = p.Name
 			}
-			policyID := ""
-			if listPolicy != "" {
+
+			// HNAS lists schedules of one policy or one EVS at a time; policies
+			// say which EVSs to ask.
+			list := client.ListReplicationSchedulesOfEVS
+			var parents []string
+			switch {
+			case listPolicy != "" && listEVS != "":
+				return fmt.Errorf("--policy and --evs cannot be used together")
+			case listPolicy != "":
 				p, err := matchReplicationPolicy(policies, listPolicy)
 				if err != nil {
 					return err
 				}
-				policyID = p.ID.String()
-				policies = []api.ObjectReplicationPolicy{p}
-			}
-			var evsIDs []string
-			if listEVS != "" {
-				evsIDs = []string{listEVS}
-			} else {
+				list = client.ListReplicationSchedulesOfPolicy
+				parents = []string{p.ObjectID.String()}
+			case listEVS != "":
+				parents = []string{listEVS}
+			default:
 				seen := map[string]bool{}
 				for _, p := range policies {
 					if id := p.SourceVirtualServerID.String(); !seen[id] {
 						seen[id] = true
-						evsIDs = append(evsIDs, id)
+						parents = append(parents, id)
 					}
 				}
 			}
@@ -88,14 +93,10 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 				items []api.ObjectReplicationSchedule
 				raw   []json.RawMessage
 			}
-			results := pool.Map(ctx, evsIDs, app.Concurrency, func(c context.Context, id string) (page, error) {
-				n, err := strconv.Atoi(id)
+			results := pool.Map(ctx, parents, app.Concurrency, func(c context.Context, id string) (page, error) {
+				items, resp, err := list(c, id)
 				if err != nil {
-					return page{}, fmt.Errorf("EVS ID %q is not a number", id)
-				}
-				items, resp, err := client.ListObjectReplicationSchedules(c, n)
-				if err != nil {
-					return page{}, fmt.Errorf("list schedules of EVS %s: %w", id, err)
+					return page{}, fmt.Errorf("list object replication schedules: %w", err)
 				}
 				raw, err := api.DecodeList[json.RawMessage](resp.Body, "objectReplicationSchedules")
 				return page{items, raw}, err
@@ -106,12 +107,8 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 				if r.Err != nil {
 					return r.Err
 				}
-				for i, s := range r.Value.items {
-					if policyID == "" || s.PolicyID.String() == policyID {
-						items = append(items, s)
-						raw = append(raw, r.Value.raw[i])
-					}
-				}
+				items = append(items, r.Value.items...)
+				raw = append(raw, r.Value.raw...)
 			}
 			rawJSON, err := json.Marshal(map[string]any{"objectReplicationSchedules": raw})
 			if err != nil {
@@ -127,17 +124,17 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 					policy = s.PolicyID.String()
 				}
 				row := []string{
-					output.Dash(s.CanonicalID()),
+					output.Dash(s.ObjectID.String()),
 					output.Dash(policy),
-					output.Dash(s.Type),
+					output.Dash(s.IntervalType),
 					scheduleInterval(s),
-					output.BoolYN(s.Enabled),
-					formatReplicationTime(s.NextRunSchedule),
+					output.BoolYN(s.IsEnabled),
+					formatReplicationTime(s.NextRunTime),
 				}
-				ids = append(ids, s.CanonicalID())
+				ids = append(ids, s.ObjectID.String())
 				rows = append(rows, row)
 				wideRows = append(wideRows, append(row[:len(row):len(row)],
-					formatReplicationTime(s.FinalRunSchedule), output.Dash(s.PolicyID.String())))
+					formatReplicationTime(s.FinalRunTime), output.Dash(s.PolicyID.String())))
 			}
 			headers := []string{"OBJECT ID", "POLICY", "TYPE", "INTERVAL", "ENABLED", "NEXT RUN"}
 			return output.Write(app.Stdout, opts, output.TableSpec{
@@ -175,63 +172,64 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 				return err
 			}
 			pairs := [][2]string{
-				{"Object ID", output.Dash(s.CanonicalID())},
-				{"Schedule ID", output.Dash(s.ID.String())},
+				{"Object ID", output.Dash(s.ObjectID.String())},
+				{"Schedule ID", output.Dash(s.ScheduleID.String())},
+				{"Policy Object ID", output.Dash(s.PolicyObjectID.String())},
 				{"Policy ID", output.Dash(s.PolicyID.String())},
-				{"Type", output.Dash(s.Type)},
+				{"Type", output.Dash(s.IntervalType)},
 				{"Interval", scheduleInterval(s)},
-				{"Enabled", output.BoolYN(s.Enabled)},
-				{"Next Run", formatReplicationTime(s.NextRunSchedule)},
-				{"Final Run", formatReplicationTime(s.FinalRunSchedule)},
+				{"Enabled", output.BoolYN(s.IsEnabled)},
+				{"Next Run", formatReplicationTime(s.NextRunTime)},
+				{"Final Run", formatReplicationTime(s.FinalRunTime)},
 			}
 			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, s)
 		},
 	}
 
-	once := map[string]any{}
+	once := map[string]any{"intervalType": "ONCE_ONLY"}
 	var onceTest bool
 	onceFlags := flag.NewFlagSet("create-once", flag.ContinueOnError)
-	onceFlags.Var(&payloadFlag{once, "nextRunSchedule", parseReplicationTime}, "at", "When to run (required): "+timeHelp)
-	onceFlags.BoolVar(&onceTest, "test", false, "Test only; replicate nothing")
+	onceFlags.Var(&payloadFlag{once, "nextRunTime", parseNextRun}, "at", `When to run (required): "now", `+timeHelp)
+	onceFlags.BoolVar(&onceTest, "test", false, "Test only (DRY_RUN_DETAILED); replicate nothing")
 	onceCmd := &cli.Command{
 		Name:    "create-once",
 		Use:     "create-once <policy> --at <time>",
-		Short:   "Schedule a single run (POST /storage/object-replication-schedules/run-once-schedule)",
+		Short:   "Schedule a single run (POST /storage/object-replication/policies/{objectId}/schedules)",
 		Example: `hnasctl replication schedules create-once finance-dr --at "2027-01-01 02:00"`,
 		Flags:   onceFlags,
 		Run: func(ctx context.Context, args []string) error {
-			if len(args) > 0 && once["nextRunSchedule"] == nil {
+			if len(args) > 0 && once["nextRunTime"] == nil {
 				return fmt.Errorf("--at is required")
 			}
 			if onceTest {
-				once["testOnly"] = true
+				once["intervalType"] = "DRY_RUN_DETAILED"
 			}
-			return app.createReplicationSchedule(ctx, args, once, (*api.Client).CreateRunOnceReplicationSchedule)
+			return app.createReplicationSchedule(ctx, args, once)
 		},
 	}
 
-	periodic := map[string]any{}
+	periodic := map[string]any{"intervalType": "PERIODIC"}
 	var continuous bool
 	perFlags := flag.NewFlagSet("create-periodic", flag.ContinueOnError)
 	perFlags.Var(&payloadFlag{periodic, "interval", parseInterval}, "interval", "Number of units between runs (required)")
-	perFlags.Var(&payloadFlag{periodic, "unit", oneOf(scheduleUnits)}, "unit", strings.Join(scheduleUnits, ", ")+" (required)")
-	perFlags.Var(&payloadFlag{periodic, "noEarlyThan", parseReplicationTime}, "start", "First run (default: decided by HNAS): "+timeHelp)
-	perFlags.Var(&payloadFlag{periodic, "noLaterThan", parseReplicationTime}, "end", "Final run (default: never ends): "+timeHelp)
+	perFlags.Var(&payloadFlag{periodic, "intervalUnit", oneOf(scheduleUnits)}, "unit", strings.Join(scheduleUnits, ", ")+" (required)")
+	perFlags.Var(&payloadFlag{periodic, "nextRunTime", parseNextRun}, "start", `First run (required): "now", `+timeHelp)
+	perFlags.Var(&payloadFlag{periodic, "finalRunTime", parseReplicationTime}, "end", "Final run (default: never ends): "+timeHelp)
 	perFlags.BoolVar(&continuous, "continuous", false, "Make the schedule CONTINUOUS instead of PERIODIC")
 	periodicCmd := &cli.Command{
 		Name:    "create-periodic",
-		Use:     "create-periodic <policy> --interval <n> --unit <unit>",
-		Short:   "Schedule repeated runs (POST /storage/object-replication-schedules/periodic-schedule)",
+		Use:     "create-periodic <policy> --interval <n> --unit <unit> --start <time>",
+		Short:   "Schedule repeated runs (POST /storage/object-replication/policies/{objectId}/schedules)",
 		Example: `hnasctl replication schedules create-periodic finance-dr --interval 1 --unit DAY --start "2027-01-01 02:00"`,
 		Flags:   perFlags,
 		Run: func(ctx context.Context, args []string) error {
-			if len(args) > 0 && (periodic["interval"] == nil || periodic["unit"] == nil) {
-				return fmt.Errorf("--interval and --unit are required")
+			if len(args) > 0 && (periodic["interval"] == nil || periodic["intervalUnit"] == nil || periodic["nextRunTime"] == nil) {
+				return fmt.Errorf("--interval, --unit and --start are required")
 			}
 			if continuous {
-				periodic["isPeriodic"] = false
+				periodic["intervalType"] = "CONTINUOUS"
 			}
-			return app.createReplicationSchedule(ctx, args, periodic, (*api.Client).CreatePeriodicReplicationSchedule)
+			return app.createReplicationSchedule(ctx, args, periodic)
 		},
 	}
 
@@ -241,10 +239,10 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 	uFlags.BoolVar(&enable, "enable", false, "Enable the schedule")
 	uFlags.BoolVar(&disable, "disable", false, "Disable the schedule")
 	uFlags.Var(&payloadFlag{changes, "interval", parseInterval}, "interval", "Number of units between runs")
-	uFlags.Var(&payloadFlag{changes, "unit", oneOf(scheduleUnits)}, "unit", strings.Join(scheduleUnits, ", "))
-	uFlags.Var(&payloadFlag{changes, "type", oneOf(scheduleTypes)}, "type", strings.Join(scheduleTypes, ", "))
-	uFlags.Var(&payloadFlag{changes, "nextRunSchedule", parseReplicationTime}, "next-run", "Next run: "+timeHelp)
-	uFlags.Var(&payloadFlag{changes, "finalRunSchedule", func(s string) (any, error) {
+	uFlags.Var(&payloadFlag{changes, "intervalUnit", oneOf(scheduleUnits)}, "unit", strings.Join(scheduleUnits, ", "))
+	uFlags.Var(&payloadFlag{changes, "intervalType", oneOf(scheduleTypes)}, "type", strings.Join(scheduleTypes, ", "))
+	uFlags.Var(&payloadFlag{changes, "nextRunTime", parseNextRun}, "next-run", `Next run: "now", `+timeHelp)
+	uFlags.Var(&payloadFlag{changes, "finalRunTime", func(s string) (any, error) {
 		if strings.EqualFold(s, "never") {
 			return int64(neverRun), nil
 		}
@@ -253,7 +251,7 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 	updateCmd := &cli.Command{
 		Name:    "update",
 		Use:     "update <schedule-object-id> [flags]",
-		Short:   "Update a schedule (PATCH /storage/object-replication-schedules/{objectId})",
+		Short:   "Update a schedule (PATCH /storage/object-replication/schedules/{objectId})",
 		Example: `hnasctl replication schedules update <schedule-object-id> --disable`,
 		Flags:   uFlags,
 		Run: func(ctx context.Context, args []string) error {
@@ -265,7 +263,7 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 				return fmt.Errorf("--enable and --disable cannot be used together")
 			}
 			if enable || disable {
-				changes["enabled"] = enable
+				changes["isEnabled"] = enable
 			}
 			if len(changes) == 0 {
 				return fmt.Errorf("specify at least one field to update (--enable, --disable, --interval, --unit, --type, --next-run, --final-run)")
@@ -276,24 +274,40 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			// HNAS requires every setting in an update, so start from the current ones.
+			// Send the current settings along with the changes, so that HNAS
+			// cannot reset one that is left out.
 			s, _, err := client.GetObjectReplicationSchedule(ctx, id)
 			if err != nil {
 				return fmt.Errorf("read current schedule: %w", err)
 			}
-			if s.Type == "" || s.Unit == "" {
+			if s.IntervalType == "" {
 				return fmt.Errorf("HNAS did not report the schedule's current settings, so it cannot be updated safely")
 			}
-			payload := map[string]any{
-				"enabled":          s.Enabled,
-				"interval":         int64(s.Interval),
-				"unit":             s.Unit,
-				"type":             s.Type,
-				"nextRunSchedule":  int64(s.NextRunSchedule),
-				"finalRunSchedule": int64(s.FinalRunSchedule),
+			payload := map[string]any{"isEnabled": s.IsEnabled, "intervalType": s.IntervalType}
+			if s.Interval > 0 {
+				payload["interval"] = int64(s.Interval)
+				if s.IntervalUnit != "" {
+					payload["intervalUnit"] = s.IntervalUnit
+				}
+			}
+			// A next run of 0 would start a replication at once, so it is only
+			// sent when asked for.
+			if s.NextRunTime > 0 && s.NextRunTime != neverRun {
+				payload["nextRunTime"] = int64(s.NextRunTime)
+			}
+			if s.FinalRunTime > 0 && s.FinalRunTime != neverRun {
+				payload["finalRunTime"] = int64(s.FinalRunTime)
 			}
 			for k, v := range changes {
 				payload[k] = v
+			}
+			if payload["finalRunTime"] == int64(neverRun) {
+				delete(payload, "finalRunTime") // Without one, the schedule never ends.
+			}
+			if kind := payload["intervalType"]; kind == "PERIODIC" || kind == "CONTINUOUS" {
+				if payload["interval"] == nil || payload["intervalUnit"] == nil {
+					return fmt.Errorf("a %s schedule needs --interval and --unit", kind)
+				}
 			}
 			resp, err := client.UpdateObjectReplicationSchedule(ctx, id, payload)
 			if err != nil {
@@ -311,7 +325,7 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 		Name:    "delete",
 		Aliases: []string{"rm"},
 		Use:     "delete <schedule-object-id> --yes",
-		Short:   "Delete a schedule (DELETE /storage/object-replication-schedules/{objectId})",
+		Short:   "Delete a schedule (DELETE /storage/object-replication/schedules/{objectId})",
 		Flags:   delFlags,
 		Run: func(ctx context.Context, args []string) error {
 			id, err := requireArg(args, "schedule-object-id")
@@ -338,37 +352,21 @@ func newReplicationSchedulesCmd(app *App) *cli.Command {
 	return cmd
 }
 
-func (a *App) createReplicationSchedule(ctx context.Context, args []string, payload map[string]any,
-	create func(*api.Client, context.Context, map[string]any) (*api.Response, error)) error {
-	ref, err := requireArg(args, "policy")
-	if err != nil {
-		return err
-	}
-	client, err := a.NewClient()
-	if err != nil {
-		return err
-	}
-	defer client.CloseIdleConnections()
-	p, err := findReplicationPolicy(ctx, client, ref)
-	if err != nil {
-		return err
-	}
-	if p.ObjectID == "" {
-		return fmt.Errorf("HNAS reported no objectId for object replication policy %q", ref)
-	}
-	payload["objectReplicationPolicyObjectId"] = p.ObjectID.String()
-	resp, err := create(client, ctx, payload)
-	if err != nil {
-		return err
-	}
-	return a.writeMutationResult("Created", "schedule for object replication policy", ref, resp)
+func (a *App) createReplicationSchedule(ctx context.Context, args []string, payload map[string]any) error {
+	return a.withReplicationPolicy(ctx, args, func(client *api.Client, p api.ObjectReplicationPolicy) error {
+		resp, err := client.CreateObjectReplicationSchedule(ctx, p.ObjectID.String(), payload)
+		if err != nil {
+			return err
+		}
+		return a.writeMutationResult("Created", "schedule for object replication policy", p.Name, resp)
+	})
 }
 
 func scheduleInterval(s api.ObjectReplicationSchedule) string {
 	if s.Interval == 0 {
 		return "-" // Runs once; HNAS still reports a unit.
 	}
-	return fmt.Sprintf("%d %s", s.Interval, s.Unit)
+	return fmt.Sprintf("%d %s", s.Interval, s.IntervalUnit)
 }
 
 func formatReplicationTime(t api.FlexInt64) string {
@@ -376,6 +374,14 @@ func formatReplicationTime(t api.FlexInt64) string {
 		return "-"
 	}
 	return time.Unix(int64(t), 0).Format("2006-01-02 15:04 MST")
+}
+
+// parseNextRun also accepts "now", which HNAS writes as 0.
+func parseNextRun(s string) (any, error) {
+	if strings.EqualFold(s, "now") {
+		return int64(0), nil
+	}
+	return parseReplicationTime(s)
 }
 
 func parseReplicationTime(s string) (any, error) {

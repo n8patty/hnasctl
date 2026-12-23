@@ -29,8 +29,8 @@ func (a *App) withReplicationPolicy(ctx context.Context, args []string, fn func(
 	if err != nil {
 		return err
 	}
-	if p.ID == "" {
-		return fmt.Errorf("HNAS reported no id for object replication policy %q", ref)
+	if p.ObjectID == "" {
+		return fmt.Errorf("HNAS reported no objectId for object replication policy %q", ref)
 	}
 	return fn(client, p)
 }
@@ -43,12 +43,12 @@ func newReplicationStartCmd(app *App) *cli.Command {
 	return &cli.Command{
 		Name:  "start",
 		Use:   "start <policy> [--type DRY]",
-		Short: "Start a replication now (POST /storage/object-replications/start)",
+		Short: "Start a replication now (POST /storage/object-replication/policies/{objectId}/start)",
 		Flags: flags,
 		Run: func(ctx context.Context, args []string) error {
 			return app.withReplicationPolicy(ctx, args, func(client *api.Client, p api.ObjectReplicationPolicy) error {
 				runType := opts["type"].(string)
-				resp, err := client.StartObjectReplication(ctx, p.ID.String(), runType)
+				resp, err := client.StartObjectReplication(ctx, p.ObjectID.String(), runType)
 				if err != nil {
 					return err
 				}
@@ -62,10 +62,10 @@ func newReplicationStopCmd(app *App) *cli.Command {
 	return &cli.Command{
 		Name:  "stop",
 		Use:   "stop <policy>",
-		Short: "Stop a running replication (POST /storage/object-replications/stop)",
+		Short: "Stop a running replication (POST /storage/object-replication/policies/{objectId}/stop)",
 		Run: func(ctx context.Context, args []string) error {
 			return app.withReplicationPolicy(ctx, args, func(client *api.Client, p api.ObjectReplicationPolicy) error {
-				resp, err := client.StopObjectReplication(ctx, p.ID.String())
+				resp, err := client.StopObjectReplication(ctx, p.ObjectID.String())
 				if err != nil {
 					return err
 				}
@@ -82,7 +82,7 @@ func newReplicationLastReportCmd(app *App) *cli.Command {
 	return &cli.Command{
 		Name:  "last-report",
 		Use:   "last-report <policy>",
-		Short: "Show a policy's latest run (GET /storage/object-replications/last-report)",
+		Short: "Show a policy's latest run (GET /storage/object-replication/policies/{objectId}/reports/last)",
 		Flags: flags,
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
@@ -90,7 +90,7 @@ func newReplicationLastReportCmd(app *App) *cli.Command {
 				return err
 			}
 			return app.withReplicationPolicy(ctx, args, func(client *api.Client, p api.ObjectReplicationPolicy) error {
-				r, resp, err := client.GetLastObjectReplicationReport(ctx, p.ID.String(), withLog)
+				r, resp, err := client.GetLastObjectReplicationReport(ctx, p.ObjectID.String(), withLog)
 				if err != nil {
 					return err
 				}
@@ -126,7 +126,7 @@ func newReplicationReportsCmd(app *App) *cli.Command {
 	return &cli.Command{
 		Name:  "reports",
 		Use:   "reports <policy>",
-		Short: "List a policy's runs (GET /storage/object-replications/reports)",
+		Short: "List a policy's runs (GET /storage/object-replication/policies/{objectId}/reports)",
 		Flags: flags,
 		Run: func(ctx context.Context, args []string) error {
 			opts, err := app.OutputOptions()
@@ -134,7 +134,7 @@ func newReplicationReportsCmd(app *App) *cli.Command {
 				return err
 			}
 			return app.withReplicationPolicy(ctx, args, func(client *api.Client, p api.ObjectReplicationPolicy) error {
-				items, resp, err := client.ListObjectReplicationReports(ctx, p.ID.String(), withLog)
+				items, resp, err := client.ListObjectReplicationReports(ctx, p.ObjectID.String(), withLog)
 				if err != nil {
 					return err
 				}
@@ -175,10 +175,39 @@ func newReplicationReportsCmd(app *App) *cli.Command {
 	}
 }
 
+func newReplicationDeleteReportsCmd(app *App) *cli.Command {
+	var yes bool
+	flags := flag.NewFlagSet("delete-reports", flag.ContinueOnError)
+	flags.BoolVar(&yes, "yes", false, "Confirm deletion")
+	flags.BoolVar(&yes, "y", false, "Confirm deletion")
+	return &cli.Command{
+		Name:  "delete-reports",
+		Use:   "delete-reports <policy> --yes",
+		Short: "Delete all of a policy's reports (DELETE /storage/object-replication/policies/{objectId}/reports)",
+		Flags: flags,
+		Run: func(ctx context.Context, args []string) error {
+			ref, err := requireArg(args, "policy")
+			if err != nil {
+				return err
+			}
+			if err := requireConfirm(yes, "delete all reports of object replication policy "+ref); err != nil {
+				return err
+			}
+			return app.withReplicationPolicy(ctx, args, func(client *api.Client, p api.ObjectReplicationPolicy) error {
+				resp, err := client.DeleteObjectReplicationReports(ctx, p.ObjectID.String())
+				if err != nil {
+					return err
+				}
+				return app.writeMutationResult("Deleted", "reports of object replication policy", p.Name, resp)
+			})
+		},
+	}
+}
+
 func newReplicationPortCmd(app *App) *cli.Command {
 	return &cli.Command{
 		Name:  "port",
-		Short: "Show the port this cluster listens on for replication (GET /storage/object-replications/port)",
+		Short: "Show the port this cluster listens on for replication (GET /storage/object-replication/port)",
 		Run: func(ctx context.Context, args []string) error {
 			if len(args) > 0 {
 				return fmt.Errorf("port only shows the port; to change it, use: hnasctl replication set-port %s --yes", args[0])
@@ -210,7 +239,7 @@ func newReplicationSetPortCmd(app *App) *cli.Command {
 	return &cli.Command{
 		Name:  "set-port",
 		Use:   "set-port <port> --yes",
-		Short: "Change the port this cluster listens on for replication (PUT /storage/object-replications/port)",
+		Short: "Change the port this cluster listens on for replication (PUT /storage/object-replication/port)",
 		Flags: flags,
 		Run: func(ctx context.Context, args []string) error {
 			arg, err := requireArg(args, "port")
@@ -241,7 +270,7 @@ func newReplicationSetPortCmd(app *App) *cli.Command {
 func newReplicationTargetCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
 		Name:  "target",
-		Short: "Set whether a filesystem is an object replication target (POST /storage/filesystems/{id})",
+		Short: "Manage filesystems that are object replication targets",
 	}
 	sub := func(name, short string, enable bool) *cli.Command {
 		var yes, transfer bool
@@ -287,8 +316,64 @@ func newReplicationTargetCmd(app *App) *cli.Command {
 		}
 	}
 	cmd.AddCommand(
-		sub("enable", "Make a filesystem an object replication target", true),
-		sub("disable", "Stop a filesystem being an object replication target", false),
+		sub("enable", "Make a filesystem an object replication target (POST /storage/filesystems/{id})", true),
+		sub("disable", "Stop a filesystem being an object replication target (POST /storage/filesystems/{id})", false),
+		newReplicationTargetSnapshotsCmd(app),
 	)
 	return cmd
+}
+
+func newReplicationTargetSnapshotsCmd(app *App) *cli.Command {
+	return &cli.Command{
+		Name:  "snapshots",
+		Use:   "snapshots <filesystem>",
+		Short: "List replicated snapshots on a target (GET /storage/filesystems/{id}/replication-snapshots)",
+		Run: func(ctx context.Context, args []string) error {
+			ref, err := requireArg(args, "filesystem")
+			if err != nil {
+				return err
+			}
+			opts, err := app.OutputOptions()
+			if err != nil {
+				return err
+			}
+			client, err := app.NewClient()
+			if err != nil {
+				return err
+			}
+			defer client.CloseIdleConnections()
+			filesystems, _, err := client.ListFilesystems(ctx, "", "")
+			if err != nil {
+				return fmt.Errorf("list filesystems: %w", err)
+			}
+			id, err := replicationFilesystemID(filesystems, ref)
+			if err != nil {
+				return err
+			}
+			items, resp, err := client.ListReplicationSnapshots(ctx, id)
+			if err != nil {
+				return err
+			}
+			rows := make([][]string, 0, len(items))
+			ids := make([]string, 0, len(items))
+			for _, s := range items {
+				ids = append(ids, s.TargetSnapshotName)
+				rows = append(rows, []string{
+					output.Dash(s.TargetSnapshotName),
+					output.Dash(s.Status),
+					output.Dash(s.Type),
+					output.Dash(s.SourceSnapshotName),
+					formatReplicationTime(s.SourceSnapshotTime),
+					output.Dash(s.SourceFilesystemID.String()),
+				})
+			}
+			return output.Write(app.Stdout, opts, output.TableSpec{
+				Headers: []string{"TARGET SNAPSHOT", "STATUS", "TYPE", "SOURCE SNAPSHOT", "SOURCE TIME", "SOURCE FS ID"},
+				Rows:    rows,
+				IDs:     ids,
+				RawJSON: resp.Body,
+				Data:    items,
+			})
+		},
+	}
 }

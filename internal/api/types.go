@@ -672,42 +672,48 @@ func (s Snapshot) CanonicalFS() string {
 }
 func (s Snapshot) CanonicalTime() string { return firstNonEmpty(s.CreationTime, s.CreatedAt) }
 
-// ObjectReplicationPolicy represents an object replication policy (/storage/object-replication-policies).
+// ObjectReplicationPolicy represents an object replication policy (/v9/storage/object-replication/policies).
 type ObjectReplicationPolicy struct {
 	ObjectID                    FlexID    `json:"objectId,omitempty"`
-	ID                          FlexID    `json:"id,omitempty"`
+	PolicyID                    FlexID    `json:"policyId,omitempty"`
 	Name                        string    `json:"name,omitempty"`
 	SourceVirtualServerID       FlexID    `json:"sourceVirtualServerId,omitempty"`
+	SourceIPAddress             string    `json:"sourceIpAddress,omitempty"`
 	SourceFilesystemID          FlexID    `json:"sourceFilesystemId,omitempty"`
+	SourceFilesystemLabel       string    `json:"sourceFilesystemLabel,omitempty"`
 	SourceSnapshotRuleName      string    `json:"sourceSnapshotRuleName,omitempty"`
-	DestinationIPAddress        string    `json:"destinationIPAddress,omitempty"`
+	DestinationIPAddress        string    `json:"destinationIpAddress,omitempty"`
 	DestinationPort             FlexInt64 `json:"destinationPort,omitempty"`
-	DestinationFilesystemName   string    `json:"destinationFilesystemName,omitempty"`
+	DestinationFilesystemLabel  string    `json:"destinationFilesystemLabel,omitempty"`
 	DestinationSnapshotRuleName string    `json:"destinationSnapshotRuleName,omitempty"`
 }
 
-func (p ObjectReplicationPolicy) CanonicalID() string {
-	return firstNonEmpty(p.ObjectID.String(), p.ID.String())
-}
-
-// ObjectReplicationSchedule represents an object replication schedule (/storage/object-replication-schedules).
+// ObjectReplicationSchedule represents an object replication schedule (/v9/storage/object-replication/schedules).
 type ObjectReplicationSchedule struct {
-	ObjectID         FlexID    `json:"objectId,omitempty"`
-	ID               FlexID    `json:"id,omitempty"`
-	PolicyID         FlexID    `json:"policyId,omitempty"`
-	Type             string    `json:"type,omitempty"`
-	Enabled          bool      `json:"enabled"`
-	Interval         FlexInt64 `json:"interval"`
-	Unit             string    `json:"unit,omitempty"`
-	NextRunSchedule  FlexInt64 `json:"nextRunSchedule"`
-	FinalRunSchedule FlexInt64 `json:"finalRunSchedule"`
+	ObjectID       FlexID    `json:"objectId,omitempty"`
+	ScheduleID     FlexID    `json:"scheduleId,omitempty"`
+	PolicyID       FlexID    `json:"policyId,omitempty"`
+	PolicyObjectID FlexID    `json:"policyObjectId,omitempty"`
+	IntervalType   string    `json:"intervalType,omitempty"`
+	Interval       FlexInt64 `json:"interval"`
+	IntervalUnit   string    `json:"intervalUnit,omitempty"`
+	IsEnabled      bool      `json:"isEnabled"`
+	NextRunTime    FlexInt64 `json:"nextRunTime"`
+	FinalRunTime   FlexInt64 `json:"finalRunTime"`
 }
 
-func (s ObjectReplicationSchedule) CanonicalID() string {
-	return firstNonEmpty(s.ObjectID.String(), s.ID.String())
+// ReplicationSnapshot is a replicated snapshot on a target filesystem.
+type ReplicationSnapshot struct {
+	Status             string    `json:"replicationSnapshotStatus,omitempty"`
+	Type               string    `json:"replicationType,omitempty"`
+	SourceFilesystemID FlexID    `json:"sourceFilesystemId,omitempty"`
+	SourceSnapshotName string    `json:"sourceSnapshotName,omitempty"`
+	SourceSnapshotTime FlexInt64 `json:"sourceSnapshotTime"`
+	TargetFilesystemID FlexID    `json:"targetFilesystemId,omitempty"`
+	TargetSnapshotName string    `json:"targetSnapshotName,omitempty"`
 }
 
-// ObjectReplicationReport describes one run of an object replication policy (/storage/object-replications).
+// ObjectReplicationReport describes one run of an object replication policy (/v9/storage/object-replication/policies/{id}/reports).
 type ObjectReplicationReport struct {
 	PolicyID                          FlexID    `json:"policyId,omitempty"`
 	PolicyName                        string    `json:"policyName,omitempty"`

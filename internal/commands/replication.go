@@ -19,7 +19,8 @@ func newReplicationCmd(app *App) *cli.Command {
 		Short:   "Manage object replication: policies, schedules, runs, reports and targets",
 		Long: `Manage object replication: policies, schedules, runs, reports and targets.
 
-<policy> is a policy's name, id or objectId. <filesystem> is a label or ID.`,
+Needs HNAS REST API v9. <policy> is a policy's name, policyId or objectId.
+<filesystem> is a label or ID.`,
 	}
 	cmd.AddCommand(
 		newReplicationPoliciesCmd(app),
@@ -28,6 +29,7 @@ func newReplicationCmd(app *App) *cli.Command {
 		newReplicationStopCmd(app),
 		newReplicationLastReportCmd(app),
 		newReplicationReportsCmd(app),
+		newReplicationDeleteReportsCmd(app),
 		newReplicationPortCmd(app),
 		newReplicationSetPortCmd(app),
 		newReplicationTargetCmd(app),
@@ -39,7 +41,7 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 	cmd := &cli.Command{
 		Name:    "policies",
 		Aliases: []string{"policy"},
-		Short:   "Manage object replication policies (/storage/object-replication-policies)",
+		Short:   "Manage object replication policies (/storage/object-replication/policies)",
 	}
 
 	var listFS, listEVS string
@@ -68,20 +70,11 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 			}
 			raw := resp.Body
 
-			// Policies hold only the source filesystem's ID; look up labels for people.
-			var filesystems []api.Filesystem
-			switch opts.Format {
-			case output.FormatJSON, output.FormatJSONCompact, output.FormatNDJSON, output.FormatQuiet:
-			default:
-				if len(items) > 0 && listFS == "" {
-					// Without labels the IDs are shown, so a failure here is not fatal.
-					filesystems, _, _ = client.ListFilesystems(ctx, "", "")
-				}
-			}
 			if listFS != "" || listEVS != "" {
 				fsID := ""
 				if listFS != "" {
-					if filesystems, _, err = client.ListFilesystems(ctx, "", ""); err != nil {
+					filesystems, _, err := client.ListFilesystems(ctx, "", "")
+					if err != nil {
 						return fmt.Errorf("list filesystems: %w", err)
 					}
 					if fsID, err = replicationFilesystemID(filesystems, listFS); err != nil {
@@ -101,30 +94,27 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 				}
 			}
 
-			labels := make(map[string]string, len(filesystems))
-			for _, f := range filesystems {
-				labels[f.FilesystemID.String()] = f.CanonicalName()
-			}
 			rows := make([][]string, 0, len(items))
 			wideRows := make([][]string, 0, len(items))
 			ids := make([]string, 0, len(items))
 			for _, p := range items {
-				source := labels[p.SourceFilesystemID.String()]
+				source := p.SourceFilesystemLabel
 				if source == "" {
 					source = p.SourceFilesystemID.String()
 				}
 				row := []string{
-					output.Dash(p.CanonicalID()),
+					output.Dash(p.ObjectID.String()),
 					output.Dash(p.Name),
 					output.Dash(p.SourceVirtualServerID.String()),
 					output.Dash(source),
 					output.Dash(p.DestinationIPAddress),
-					output.Dash(p.DestinationFilesystemName),
+					output.Dash(p.DestinationFilesystemLabel),
 				}
-				ids = append(ids, p.CanonicalID())
+				ids = append(ids, p.ObjectID.String())
 				rows = append(rows, row)
 				wideRows = append(wideRows, append(row[:len(row):len(row)],
 					formatPort(p.DestinationPort),
+					output.Dash(p.SourceIPAddress),
 					output.Dash(p.SourceSnapshotRuleName),
 					output.Dash(p.DestinationSnapshotRuleName),
 				))
@@ -132,7 +122,7 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 			headers := []string{"OBJECT ID", "NAME", "SOURCE EVS", "SOURCE FS", "DEST IP", "DEST FS"}
 			return output.Write(app.Stdout, opts, output.TableSpec{
 				Headers:     headers,
-				WideHeaders: append(headers[:len(headers):len(headers)], "DEST PORT", "SOURCE SNAP RULE", "DEST SNAP RULE"),
+				WideHeaders: append(headers[:len(headers):len(headers)], "DEST PORT", "SOURCE IP", "SOURCE SNAP RULE", "DEST SNAP RULE"),
 				Rows:        rows,
 				WideRows:    wideRows,
 				IDs:         ids,
@@ -165,20 +155,22 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 			if err != nil {
 				return err
 			}
-			p, resp, err := client.GetObjectReplicationPolicy(ctx, found.CanonicalID())
+			p, resp, err := client.GetObjectReplicationPolicy(ctx, found.ObjectID.String())
 			if err != nil {
 				return err
 			}
 			pairs := [][2]string{
-				{"Object ID", output.Dash(p.CanonicalID())},
-				{"Policy ID", output.Dash(p.ID.String())},
+				{"Object ID", output.Dash(p.ObjectID.String())},
+				{"Policy ID", output.Dash(p.PolicyID.String())},
 				{"Name", output.Dash(p.Name)},
 				{"Source EVS", output.Dash(p.SourceVirtualServerID.String())},
+				{"Source IP", output.Dash(p.SourceIPAddress)},
+				{"Source Filesystem", output.Dash(p.SourceFilesystemLabel)},
 				{"Source Filesystem ID", output.Dash(p.SourceFilesystemID.String())},
 				{"Source Snapshot Rule", output.Dash(p.SourceSnapshotRuleName)},
 				{"Destination IP", output.Dash(p.DestinationIPAddress)},
 				{"Destination Port", formatPort(p.DestinationPort)},
-				{"Destination Filesystem", output.Dash(p.DestinationFilesystemName)},
+				{"Destination Filesystem", output.Dash(p.DestinationFilesystemLabel)},
 				{"Destination Snapshot Rule", output.Dash(p.DestinationSnapshotRuleName)},
 			}
 			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, p)
@@ -192,12 +184,12 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 	addPolicyFlags(cFlags, created, " (required)", "Destination port (HNAS default 59550)")
 	createCmd := &cli.Command{
 		Name:    "create",
-		Short:   "Create an object replication policy (POST /storage/object-replication-policies)",
+		Short:   "Create an object replication policy (POST /storage/object-replication/policies)",
 		Example: `hnasctl replication policies create --name finance-dr --fs finance --dest-ip 10.20.0.5 --dest-fs finance_dr`,
 		Flags:   cFlags,
 		Run: func(ctx context.Context, args []string) error {
-			if cFS == "" || created["name"] == nil || created["destinationIPAddress"] == nil ||
-				created["destinationFilesystemName"] == nil {
+			if cFS == "" || created["name"] == nil || created["destinationIpAddress"] == nil ||
+				created["destinationFilesystemLabel"] == nil {
 				return fmt.Errorf("--name, --fs, --dest-ip and --dest-fs are required")
 			}
 			client, err := app.NewClient()
@@ -226,13 +218,13 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 	var uYes bool
 	changes := map[string]any{}
 	uFlags := flag.NewFlagSet("update", flag.ContinueOnError)
-	addPolicyFlags(uFlags, changes, "", "Destination port (HNAS: a new value invalidates all existing policies; needs --yes)")
+	addPolicyFlags(uFlags, changes, "", "Destination port (older HNAS docs say a new value invalidates all existing policies; needs --yes)")
 	uFlags.BoolVar(&uYes, "yes", false, "Confirm a destination port change")
 	uFlags.BoolVar(&uYes, "y", false, "Confirm a destination port change")
 	updateCmd := &cli.Command{
 		Name:    "update",
 		Use:     "update <policy> [flags]",
-		Short:   "Update an object replication policy (PATCH /storage/object-replication-policies/{objectId})",
+		Short:   "Update an object replication policy (PATCH /storage/object-replication/policies/{objectId})",
 		Example: `hnasctl replication policies update <policy> --dest-ip 10.20.0.6`,
 		Flags:   uFlags,
 		Run: func(ctx context.Context, args []string) error {
@@ -241,7 +233,7 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 				return err
 			}
 			if len(changes) == 0 {
-				return fmt.Errorf("specify at least one field to update (--name, --dest-ip, --dest-fs, --dest-port, --source-snapshot-rule, --dest-snapshot-rule)")
+				return fmt.Errorf("specify at least one field to update (--name, --dest-ip, --dest-fs, --dest-port, --source-ip, --source-snapshot-rule, --dest-snapshot-rule)")
 			}
 			client, err := app.NewClient()
 			if err != nil {
@@ -249,27 +241,30 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			// HNAS requires the name and destination in every update, so start
-			// from the current policy.
+			// Send the current settings along with the changes, so that HNAS
+			// cannot reset one that is left out.
 			p, err := findReplicationPolicy(ctx, client, ref)
 			if err != nil {
 				return err
 			}
-			if p.Name == "" || p.DestinationIPAddress == "" || p.DestinationFilesystemName == "" {
+			if p.Name == "" || p.DestinationIPAddress == "" || p.DestinationFilesystemLabel == "" {
 				return fmt.Errorf("HNAS did not report the current name and destination of policy %q, so it cannot be updated safely", ref)
 			}
 			if port, ok := changes["destinationPort"]; ok && port != int64(p.DestinationPort) {
-				if err := requireConfirm(uYes, "change the destination port, which HNAS says invalidates all existing policies,"); err != nil {
+				if err := requireConfirm(uYes, "change the destination port, which older HNAS docs say invalidates all existing policies,"); err != nil {
 					return err
 				}
 			}
 			payload := map[string]any{
-				"name":                      p.Name,
-				"destinationIPAddress":      p.DestinationIPAddress,
-				"destinationFilesystemName": p.DestinationFilesystemName,
+				"name":                       p.Name,
+				"destinationIpAddress":       p.DestinationIPAddress,
+				"destinationFilesystemLabel": p.DestinationFilesystemLabel,
 			}
 			if p.DestinationPort > 0 {
 				payload["destinationPort"] = int64(p.DestinationPort)
+			}
+			if p.SourceIPAddress != "" {
+				payload["sourceIpAddress"] = p.SourceIPAddress
 			}
 			if p.SourceSnapshotRuleName != "" {
 				payload["sourceSnapshotRuleName"] = p.SourceSnapshotRuleName
@@ -280,7 +275,7 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 			for k, v := range changes {
 				payload[k] = v
 			}
-			resp, err := client.UpdateObjectReplicationPolicy(ctx, p.CanonicalID(), payload)
+			resp, err := client.UpdateObjectReplicationPolicy(ctx, p.ObjectID.String(), payload)
 			if err != nil {
 				return err
 			}
@@ -288,15 +283,17 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 		},
 	}
 
-	var delYes bool
+	var delYes, delAbort, delKeep bool
 	delFlags := flag.NewFlagSet("delete", flag.ContinueOnError)
 	delFlags.BoolVar(&delYes, "yes", false, "Confirm deletion")
 	delFlags.BoolVar(&delYes, "y", false, "Confirm deletion")
+	delFlags.BoolVar(&delAbort, "abort", false, "Also abort any running replications of this policy")
+	delFlags.BoolVar(&delKeep, "keep-history", false, "Keep the policy's logs")
 	deleteCmd := &cli.Command{
 		Name:    "delete",
 		Aliases: []string{"rm"},
 		Use:     "delete <policy> --yes",
-		Short:   "Delete an object replication policy (DELETE /storage/object-replication-policies/{objectId})",
+		Short:   "Delete an object replication policy (DELETE /storage/object-replication/policies/{objectId})",
 		Flags:   delFlags,
 		Run: func(ctx context.Context, args []string) error {
 			ref, err := requireArg(args, "policy")
@@ -315,7 +312,7 @@ func newReplicationPoliciesCmd(app *App) *cli.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := client.DeleteObjectReplicationPolicy(ctx, p.CanonicalID())
+			resp, err := client.DeleteObjectReplicationPolicy(ctx, p.ObjectID.String(), delAbort, delKeep)
 			if err != nil {
 				return err
 			}
@@ -359,8 +356,9 @@ func addPolicyFlags(fs *flag.FlagSet, payload map[string]any, required, portUsag
 		return s, nil
 	}
 	add("name", "name", "Policy name"+required, nonEmpty)
-	add("dest-ip", "destinationIPAddress", "Destination IPv4 address"+required, nonEmpty)
-	add("dest-fs", "destinationFilesystemName", "Destination filesystem name"+required, nonEmpty)
+	add("dest-ip", "destinationIpAddress", "Destination IPv4 address"+required, nonEmpty)
+	add("dest-fs", "destinationFilesystemLabel", "Destination filesystem label"+required, nonEmpty)
+	add("source-ip", "sourceIpAddress", "Source IP address; empty lets HNAS choose", text)
 	add("source-snapshot-rule", "sourceSnapshotRuleName", "Source snapshot rule name", text)
 	add("dest-snapshot-rule", "destinationSnapshotRuleName", "Destination snapshot rule name", text)
 	add("dest-port", "destinationPort", portUsage, func(s string) (any, error) {
@@ -372,8 +370,8 @@ func addPolicyFlags(fs *flag.FlagSet, payload map[string]any, required, portUsag
 	})
 }
 
-// findReplicationPolicy finds a policy by name, id or objectId. HNAS uses the id
-// for runs and reports but the objectId everywhere else, so callers need both.
+// findReplicationPolicy finds a policy by name, policyId or objectId. HNAS wants
+// the objectId in requests.
 func findReplicationPolicy(ctx context.Context, client *api.Client, ref string) (api.ObjectReplicationPolicy, error) {
 	policies, _, err := client.ListObjectReplicationPolicies(ctx)
 	if err != nil {
@@ -385,7 +383,7 @@ func findReplicationPolicy(ctx context.Context, client *api.Client, ref string) 
 func matchReplicationPolicy(policies []api.ObjectReplicationPolicy, ref string) (api.ObjectReplicationPolicy, error) {
 	var byName []api.ObjectReplicationPolicy
 	for _, p := range policies {
-		if ref == p.ObjectID.String() || ref == p.ID.String() {
+		if ref == p.ObjectID.String() || ref == p.PolicyID.String() {
 			return p, nil
 		}
 		if ref == p.Name {
@@ -396,8 +394,8 @@ func matchReplicationPolicy(policies []api.ObjectReplicationPolicy, ref string) 
 	case 0:
 		return api.ObjectReplicationPolicy{}, fmt.Errorf("no object replication policy has the name or ID %q", ref)
 	case 1:
-		if byName[0].CanonicalID() == "" {
-			return api.ObjectReplicationPolicy{}, fmt.Errorf("HNAS reported no ID for object replication policy %q", ref)
+		if byName[0].ObjectID == "" {
+			return api.ObjectReplicationPolicy{}, fmt.Errorf("HNAS reported no objectId for object replication policy %q", ref)
 		}
 		return byName[0], nil
 	}
