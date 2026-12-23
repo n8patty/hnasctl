@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,70 +9,34 @@ import (
 )
 
 func TestVVolGetUsage(t *testing.T) {
-	quotas := map[string]string{
-		"/v9/storage/virtual-volumes/full/quotas": `{"quotas":[
-			{"objectId":"q-u","targetType":"USER","quota":{"diskUsage":5,"fileCount":7,"diskUsageThreshold":{"limit":9}}},
-			{"objectId":"q-v","targetType":"VIRTUAL_VOLUME","quota":{"diskUsage":1073741824,"fileCount":123456,"diskUsageThreshold":{"limit":10737418240}}}]}`,
-		"/v9/storage/virtual-volumes/v7/quotas":        `{"virtualVolumQuota":{"quota":{"diskUsage":1024,"fileCount":3,"diskUsageThreshold":{"limit":2048}}}}`,
-		"/v9/storage/virtual-volumes/unlimited/quotas": `{"quotas":[{"targetType":"VIRTUAL_VOLUME","quota":{"diskUsage":0,"fileCount":0,"diskUsageThreshold":{"limit":0}}}]}`,
-		"/v9/storage/virtual-volumes/none/quotas":      `{"quotas":[]}`,
+	bodies := map[string]string{
+		// Field names and string values as a real HNAS sends them.
+		"/v9/storage/virtual-volumes/real": `{"virtualVolume":{"emails":[""],"fileCount":"337","filesystemId":"06E5","name":"vv","objectId":"real","path":"/vv","permanentId":"496985331221317912","totalVolumeCapacity":"96385105920","usageVolumeCapacity":"7675904","virtualServerId":1,"virtualVolumeId":"2"}}`,
+		"/v9/storage/virtual-volumes/zero": `{"virtualVolume":{"objectId":"zero","fileCount":"0","totalVolumeCapacity":"1024","usageVolumeCapacity":"0"}}`,
+		"/v9/storage/virtual-volumes/old":  `{"virtualVolume":{"objectId":"old","name":"vv"}}`,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		id := strings.TrimPrefix(r.URL.Path, "/v9/storage/virtual-volumes/")
-		body, isQuota := quotas[r.URL.Path]
-		switch {
-		case isQuota:
-			_, _ = w.Write([]byte(body))
-		case id == "missing/quotas":
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"errorMsg":"Not found"}`))
-		case strings.HasSuffix(id, "/quotas"):
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"errorMsg":"quota trouble"}`))
-		default:
-			_, _ = w.Write([]byte(`{"virtualVolume":{"objectId":"` + id + `","name":"R&D","filesystemId":18446744073709551615}}`))
+		body, ok := bodies[r.URL.Path]
+		if !ok {
+			t.Errorf("unexpected request %s", r.URL.Path)
 		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
 	}))
 	defer srv.Close()
 	cfg := filepath.Join(t.TempDir(), "config.json")
-	run := func(args ...string) (string, string) {
-		t.Helper()
-		args = append([]string{"--config", cfg, "--endpoint", srv.URL, "--api-key", "k", "vvols", "get"}, args...)
-		out, errOut, err := runCLI(t, "", args...)
-		if err != nil {
-			t.Fatalf("%v: %v", args, err)
-		}
-		return strings.Join(strings.Fields(out), " "), errOut
-	}
 
-	for _, tc := range []struct{ id, want, stderr string }{
-		{"full", "Total Capacity: 10.00 GiB Used Capacity: 1.00 GiB File Count: 123456", ""},
-		{"v7", "Total Capacity: 2.00 KiB Used Capacity: 1.00 KiB File Count: 3", ""},
-		{"unlimited", "Total Capacity: no limit Used Capacity: 0 B File Count: 0", ""},
-		{"none", "Total Capacity: - Used Capacity: - File Count: -", "has no quota"},
-		{"missing", "Total Capacity: - Used Capacity: - File Count: -", "has no quota"},
-		{"broken", "Total Capacity: - Used Capacity: - File Count: -", "quota lookup failed"},
+	for _, tc := range []struct{ id, want string }{
+		{"real", "Total Volume Capacity: 89.77 GiB Usage Volume Capacity: 7.32 MiB File Count: 337"},
+		{"zero", "Total Volume Capacity: 1.00 KiB Usage Volume Capacity: 0 B File Count: 0"},
+		{"old", "Total Volume Capacity: - Usage Volume Capacity: - File Count: -"},
 	} {
-		out, errOut := run(tc.id)
-		if !strings.Contains(out, tc.want) {
-			t.Errorf("%s: got %q, want %q", tc.id, out, tc.want)
+		out, _, err := runCLI(t, "", "--config", cfg, "--endpoint", srv.URL, "--api-key", "k", "vvols", "get", tc.id)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.id, err)
 		}
-		if (tc.stderr == "") != (errOut == "") || !strings.Contains(errOut, tc.stderr) {
-			t.Errorf("%s: stderr %q, want %q", tc.id, errOut, tc.stderr)
+		if got := strings.Join(strings.Fields(out), " "); !strings.Contains(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.id, got, tc.want)
 		}
-	}
-
-	out, _ := run("full", "-o", "json")
-	for _, want := range []string{`"totalCapacity": 10737418240`, `"usedCapacity": 1073741824`, `"fileCount": 123456`, `"R&D"`, `18446744073709551615`} {
-		if !json.Valid([]byte(out)) || !strings.Contains(out, want) {
-			t.Errorf("json missing %s: %s", want, out)
-		}
-	}
-	if out, _ = run("none", "-o", "json"); !strings.Contains(out, `"fileCount": null`) {
-		t.Errorf("json without quota: %s", out)
-	}
-	if out, errOut := run("broken", "-o", "quiet"); out != "broken" || errOut != "" {
-		t.Errorf("quiet: %q %q", out, errOut)
 	}
 }

@@ -1,9 +1,7 @@
 package commands
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"strconv"
@@ -92,30 +90,15 @@ func newVVolsCmd(app *App) *cli.Command {
 			if err != nil {
 				return err
 			}
-			var usage vvolUsage
-			if opts.Format != output.FormatQuiet {
-				usage, err = getVVolUsage(ctx, client, id)
-				switch {
-				case ctx.Err() != nil:
-					return ctx.Err()
-				case err != nil:
-					fmt.Fprintf(app.Stderr, "warning: capacity, usage and file count unavailable: quota lookup failed: %v\n", err)
-				case usage.Used == nil:
-					fmt.Fprintln(app.Stderr, "note: this virtual volume has no quota, so HNAS reports no capacity, usage or file count for it")
-				}
-			}
-			formatSize := func(n *int64) string {
+			formatSize := func(n *api.FlexInt64) string {
 				if n == nil {
 					return "-"
 				}
-				return output.FormatBytes(*n, opts.RawBytes)
+				return output.FormatBytes(int64(*n), opts.RawBytes)
 			}
-			total, files := formatSize(usage.Total), "-"
-			if usage.Used != nil && usage.Total == nil {
-				total = "no limit"
-			}
-			if usage.Files != nil {
-				files = strconv.FormatInt(*usage.Files, 10)
+			files := "-"
+			if v.FileCount != nil {
+				files = strconv.FormatInt(int64(*v.FileCount), 10)
 			}
 			pairs := [][2]string{
 				{"Object ID", output.Dash(v.CanonicalID())},
@@ -125,11 +108,11 @@ func newVVolsCmd(app *App) *cli.Command {
 				{"Path", output.Dash(v.CanonicalPath())},
 				{"Emails", output.Dash(strings.Join(v.Emails, ", "))},
 				{"Status", output.Dash(v.Status)},
-				{"Total Capacity", total},
-				{"Used Capacity", formatSize(usage.Used)},
+				{"Total Volume Capacity", formatSize(v.TotalVolumeCapacity)},
+				{"Usage Volume Capacity", formatSize(v.UsageVolumeCapacity)},
 				{"File Count", files},
 			}
-			return output.WriteKeyValues(app.Stdout, opts, pairs, usage.addTo(resp.Body), v)
+			return output.WriteKeyValues(app.Stdout, opts, pairs, resp.Body, v)
 		},
 	}
 
@@ -231,75 +214,4 @@ func newVVolsCmd(app *App) *cli.Command {
 
 	cmd.AddCommand(listCmd, getCmd, createCmd, deleteCmd)
 	return cmd
-}
-
-// vvolUsage is what a virtual volume's own quota says about it. HNAS does not
-// report these on the virtual volume itself. A nil field is unknown or unset.
-type vvolUsage struct {
-	Total *int64
-	Used  *int64
-	Files *int64
-}
-
-func getVVolUsage(ctx context.Context, client *api.Client, vvolID string) (vvolUsage, error) {
-	var usage vvolUsage
-	quotas, _, err := client.ListQuotas(ctx, "", vvolID, "")
-	if err != nil {
-		if api.IsNotFound(err) {
-			return usage, nil
-		}
-		return usage, err
-	}
-	for _, q := range quotas {
-		// User and group quotas inside the virtual volume cover only part of it.
-		if kind := q.CanonicalType(); kind != "" && !strings.EqualFold(kind, "VIRTUAL_VOLUME") {
-			continue
-		}
-		used := q.CanonicalUsed()
-		usage.Used = &used
-		if limit := q.CanonicalLimit(); limit > 0 {
-			usage.Total = &limit
-		}
-		if q.Quota != nil {
-			files := int64(q.Quota.FileCount)
-			usage.Files = &files
-		}
-		break
-	}
-	return usage, nil
-}
-
-// addTo returns the virtual volume JSON with the usage fields added next to
-// HNAS's own fields. Unknown values are null.
-func (u vvolUsage) addTo(raw []byte) []byte {
-	var body map[string]json.RawMessage
-	if json.Unmarshal(raw, &body) != nil || body == nil {
-		return raw
-	}
-	target := body
-	inner, wrapped := body["virtualVolume"]
-	if wrapped {
-		target = nil
-		if json.Unmarshal(inner, &target) != nil || target == nil {
-			return raw
-		}
-	}
-	for key, n := range map[string]*int64{"totalCapacity": u.Total, "usedCapacity": u.Used, "fileCount": u.Files} {
-		if _, exists := target[key]; !exists {
-			target[key], _ = json.Marshal(n)
-		}
-	}
-	if wrapped {
-		body["virtualVolume"] = marshalPlain(target)
-	}
-	return marshalPlain(body)
-}
-
-// marshalPlain encodes without turning characters such as & into \u0026.
-func marshalPlain(v any) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-	return bytes.TrimSpace(buf.Bytes())
 }

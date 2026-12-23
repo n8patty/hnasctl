@@ -164,7 +164,7 @@ hnasctl replication target enable finance_dr --yes                     # on the 
 
 # Virtual Volumes & Quotas
 hnasctl vvols list --fs <fs-id>
-hnasctl vvols get <vvol-object-id>   # includes total/used capacity and file count, read from its quota
+hnasctl vvols get <vvol-object-id>   # includes total/usage volume capacity and file count
 hnasctl quotas list --vvol <vvol-object-id>
 hnasctl quotas create --vvol <vvol-object-id> --limit 500GiB --warning-pct 80 --severe-pct 90
 

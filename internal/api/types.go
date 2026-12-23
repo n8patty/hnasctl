@@ -743,6 +743,11 @@ type VirtualVolume struct {
 	Emails            []string `json:"emails,omitempty"`
 	Status            string   `json:"status,omitempty"`
 	QuotaEnabled      bool     `json:"quotaEnabled,omitempty"`
+
+	// HNAS sends these as strings. Nil means it did not send them.
+	FileCount           *FlexInt64 `json:"fileCount,omitempty"`
+	TotalVolumeCapacity *FlexInt64 `json:"totalVolumeCapacity,omitempty"`
+	UsageVolumeCapacity *FlexInt64 `json:"usageVolumeCapacity,omitempty"`
 }
 
 func (v VirtualVolume) CanonicalID() string {
